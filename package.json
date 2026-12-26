@@ -1,0 +1,37 @@
+{
+  "name": "reyden-typescript",
+  "version": "0.1.0",
+  "description": "Serve concurrent read-only SQL queries on Apache Iceberg and Delta Lake tables in Node.js.",
+  "keywords": ["reyden", "lakehouse", "apache-iceberg", "delta-lake", "sql", "analytics", "typescript"],
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": { "node": ">=22.15.0" },
+  "exports": {
+    ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" },
+    "./http": { "types": "./dist/http.d.ts", "default": "./dist/http.js" }
+  },
+  "bin": {
+    "reyden": "dist/cli.js",
+    "reyden-ts": "dist/cli.js",
+    "reyden-typescript": "dist/cli.js"
+  },
+  "files": ["dist/", "examples/", "README.md", "LICENSE"],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "prepack": "npm run build",
+    "test": "npm run build && tsc -p tsconfig.test.json && node --test 'test/*.test.mjs'",
+    "demo": "npm run build && node examples/demo.mjs",
+    "format": "prettier --write src test examples",
+    "format:check": "prettier --check src test examples"
+  },
+  "dependencies": {
+    "delta-typescript": ">=0.5.0",
+    "iceberg-sql": ">=0.8.0",
+    "iceberg-typescript": ">=0.10.0"
+  },
+  "devDependencies": {
+    "@types/node": ">=22.0.0",
+    "prettier": ">=3.0.0",
+    "typescript": ">=5.9.0"
+  }
+}
