@@ -569,3 +569,102 @@ test('a retained result is the only backing store for approved dashboards', asyn
   assert.equal(statements.evicted, 2);
   assert.equal(statements.reused, 0);
 });
+
+// Disable scan caching so each execution reaches the real Delta adapter.
+// Hold its first read while the other clients receive their statement IDs.
+async function dashboardBurst(t, beforeScan) {
+  const { delta } = await fixture(t);
+  const db = new Reyden({ cacheBytes: 0 }).registerDelta('events', delta);
+  const statement = 'select cost from events order by cost';
+  const request = await listen(t, db, { sharedDashboards: [statement], chunkRows: 1 });
+  const started = Promise.withResolvers();
+  const scan = delta.scanColumnar.bind(delta);
+  let scans = 0;
+  t.mock.method(delta, 'scanColumnar', async function* (options) {
+    started.resolve();
+    await beforeScan(++scans);
+    yield* scan(options);
+  });
+  const submit = async () => (await request({ statement, wait_timeout: '0s' })).statement_id;
+  const first = await submit();
+  await started.promise;
+  const readers = [];
+  for (let i = 0; i < 5; i++) readers.push(await submit());
+  return {
+    first,
+    readers,
+    request,
+    statement,
+    scans: () => scans,
+    cancel: (id) => request({}, path + '/' + id + '/cancel'),
+    poll: (id) => request(undefined, path + '/' + id, 200, { prefer: 'wait=5' }),
+    metrics: async () => (await request(undefined, '/metrics')).statements,
+  };
+}
+
+test('a cold dashboard burst runs once and gives each reader its own pages and byte charge', async (t) => {
+  const gate = Promise.withResolvers();
+  const { first, readers, request, statement, scans, cancel, poll, metrics } = await dashboardBurst(
+    t,
+    () => gate.promise,
+  );
+  try {
+    const canceled = readers.pop();
+    await cancel(canceled);
+    assert.equal((await poll(canceled)).status.state, 'CANCELED');
+    assert.equal((await metrics()).active, 5);
+    assert.equal(scans(), 1);
+  } finally {
+    gate.resolve();
+  }
+  const ids = [first, ...readers];
+  const results = await Promise.all(ids.map(poll));
+  assert.equal(new Set(ids).size, ids.length);
+  for (const { statement_id, result } of results) {
+    assert.deepEqual(result.data_array, [['11']]);
+    assert.equal(result.next_chunk_internal_link, path + '/' + statement_id + '/result/chunks/1');
+    assert.deepEqual((await request(undefined, result.next_chunk_internal_link)).data_array, [['19']]);
+  }
+  const stats = await metrics();
+  assert.equal(stats.reused, readers.length);
+  assert.equal(stats.active + stats.pendingBytes, 0);
+  await request({ statement });
+  assert.equal((await metrics()).bytes, stats.bytes + stats.bytes / ids.length);
+  assert.equal(scans(), 1);
+});
+
+test('canceling a dashboard producer lets readers share one replacement before its scan returns', async (t) => {
+  const gate = Promise.withResolvers();
+  const { first, readers, scans, cancel, poll, metrics } = await dashboardBurst(t, (n) =>
+    n === 1 ? gate.promise : undefined,
+  );
+  try {
+    await cancel(first);
+    for (const job of await Promise.all(readers.map(poll))) {
+      assert.deepEqual(job.result.data_array, [['11']]);
+    }
+    assert.equal(scans(), 2);
+    assert.equal((await metrics()).reused, readers.length - 1);
+  } finally {
+    gate.resolve();
+  }
+  assert.equal((await poll(first)).status.state, 'CANCELED');
+  assert.equal((await metrics()).active, 0);
+});
+
+test('two failed dashboard attempts release the remaining readers to run independently', async (t) => {
+  const failing = Promise.withResolvers();
+  const fallback = Promise.withResolvers();
+  const { first, readers, scans, poll, metrics } = await dashboardBurst(t, (n) =>
+    n <= 2 ? failing.promise : fallback.promise,
+  );
+  try {
+    failing.reject(new Error('read failed'));
+    for (const id of [first, readers.shift()]) assert.equal((await poll(id)).status.state, 'FAILED');
+    assert.equal(scans(), 2 + readers.length);
+  } finally {
+    fallback.resolve();
+  }
+  for (const job of await Promise.all(readers.map(poll))) assert.equal(job.status.state, 'SUCCEEDED');
+  assert.equal((await metrics()).reused, 0);
+});

@@ -143,7 +143,7 @@ export function createReydenServer(warehouse: Reyden, options: ServerOptions = {
                 ]),
               )
               .digest('hex');
-            const cached = jobs.reuse(job, key);
+            const cached = await jobs.reuse(job, key, deadline);
             if (cached) return cached;
           }
           return encodeResult(stream, chunkRows, path + '/' + job.id, input.limit, input.byteLimit, {

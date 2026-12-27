@@ -302,6 +302,10 @@ const server = createReydenServer(db, {
 Every submission goes through admission, planning and snapshot selection.
 A retained success can serve another request with the same template,
 typed parameter bindings, limits, table grants and snapshot identities.
+When matching requests arrive together, one executes the query while
+the others wait within their own deadlines. If it fails or is canceled,
+the waiting requests share one more attempt, then run independently.
+Only successful results are shared.
 The new statement gets its own ID, page links, lifetime and byte charge.
 Changes to either side of a join select a new result when observed.
 `Cache-Control: no-cache` requests a fresh calculation. `db.clearCache()`
@@ -387,5 +391,9 @@ query. Compare with `npm run bench:http -- --poll` for a client that checks
 unfinished statements every 10 ms.
 For a bounded heap run, build first and run
 `node --max-old-space-size=256 benchmarks/http.mjs`.
+
+Run `npm run bench:http -- --share --burst` to have all 128 clients request
+the same store range, changing the range each round. The benchmark checks
+that eight executions serve 1,024 requests and verifies every page.
 
 [Apache License 2.0](LICENSE)

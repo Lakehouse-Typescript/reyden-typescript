@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { InlineLimitError, type encodeResult } from './response.js';
-import { integer } from './scheduler.js';
+import { integer, Waiters } from './scheduler.js';
 
 export interface RetentionOptions {
   readonly maxStatements?: number;
@@ -30,6 +30,7 @@ export interface Statement {
 // until the encoder publishes a complete result or unwinds.
 export class Statements {
   readonly #jobs = new Map<string, Statement>();
+  readonly #pending = new Map<string, { job: Statement; readers: Waiters<void>; finish: () => void }>();
   readonly #maxStatements: number;
   readonly #maxActive: number;
   readonly #retentionMs: number;
@@ -79,18 +80,37 @@ export class Statements {
     if (job?.owner === owner) return job;
   }
 
-  // Reuse only published results still inside the retention window. Charge
-  // each job in full so eviction and ownership stay independent.
-  reuse(job: Statement, key: string) {
-    this.#expire();
+  async reuse(job: Statement, key: string, signal: AbortSignal) {
     job.reuseKey = key;
-    for (const other of this.#jobs.values()) {
-      if (other.reuseKey === key && other.result) {
-        this.reserve(job, other.result.bytes);
-        this.#reused++;
-        return other.result;
+    for (let waits = 0; ; waits++) {
+      signal.throwIfAborted();
+      // Recheck retention after every wake. Only a published success can be
+      // reused, and each statement pays for its own copy of the result.
+      this.#expire();
+      for (const other of this.#jobs.values()) {
+        if (other.reuseKey === key && other.result) {
+          this.reserve(job, other.result.bytes);
+          this.#reused++;
+          return other.result;
+        }
       }
+      const pending = this.#pending.get(key);
+      if (!pending) break;
+      // Share one replacement, then let readers execute independently so
+      // repeated failures cannot serialize an entire burst.
+      if (waits === 2) return;
+      await pending.readers.wait(signal);
     }
+
+    const readers = new Waiters<void>();
+    const finish = () => {
+      signal.removeEventListener('abort', finish);
+      this.#pending.delete(key);
+      readers.settle({ value: undefined });
+    };
+    this.#pending.set(key, { job, readers, finish });
+    // A canceled scan may still be unwinding when its readers can retry.
+    signal.addEventListener('abort', finish, { once: true });
   }
 
   reserve(job: Statement, size: number) {
@@ -105,6 +125,8 @@ export class Statements {
   }
 
   finish(job: Statement) {
+    const pending = job.reuseKey && this.#pending.get(job.reuseKey);
+    if (pending && (pending.job === job || job.result)) pending.finish();
     for (const wake of job.waiting) wake();
     if (!this.#jobs.delete(job.id)) return;
     if (!job.result) {

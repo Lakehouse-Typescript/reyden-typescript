@@ -12,6 +12,7 @@ import { Reyden } from 'reyden-typescript';
 import { createReydenServer } from 'reyden-typescript/http';
 
 const share = process.argv.includes('--share');
+const burst = process.argv.includes('--burst');
 const longPoll = !process.argv.includes('--poll');
 const clients = 128;
 const rounds = 8;
@@ -88,7 +89,8 @@ async function run(root) {
       const beginRound = performance.now();
       await Promise.all(
         tokens.map(async (_, i) => {
-          const lo = ((i + round) % 16) * 4;
+          // In burst mode every client asks for the same new range each round.
+          const lo = ((burst ? round : i + round) % 16) * 4;
           const expected = locations
             .slice(lo, lo + 4)
             .map(({ id, city }) => [String(id), city, String(totals[id])]);
@@ -129,7 +131,8 @@ async function run(root) {
       stats.statements.retained + stats.statements.evicted + stats.statements.expired,
       times.length,
     );
-    if (share) assert.ok(stats.statements.reused >= clients * (rounds - 1));
+    if (share && burst) assert.equal(stats.statements.reused, times.length - rounds);
+    else if (share) assert.ok(stats.statements.reused >= clients * (rounds - 1));
     else assert.equal(stats.statements.reused, 0);
     function latency(sample) {
       sample.sort((a, b) => a - b);
@@ -140,6 +143,7 @@ async function run(root) {
       JSON.stringify(
         {
           share,
+          burst,
           longPoll,
           clients,
           rounds,
@@ -148,8 +152,10 @@ async function run(root) {
           queries: times.length,
           requests,
           queriesPerSecond: Number((times.length / seconds).toFixed(2)),
-          coldBurstMs: latency(times.slice(0, clients)),
-          warmBurstsMs: latency(times.slice(clients)),
+          ...(!burst && {
+            coldBurstMs: latency(times.slice(0, clients)),
+            warmBurstsMs: latency(times.slice(clients)),
+          }),
           endToEndMs: latency(times),
           ...stats,
         },
