@@ -350,11 +350,13 @@ test('cached numeric vectors preserve nulls, signed bounds and floating point va
   }
 });
 
-test('values that would change in fixed-width storage never produce a lossy cache hit', async () => {
+test('values that would change in packed storage never produce a lossy cache hit', async () => {
   for (const [type, value] of [
     ['integer', 2 ** 31],
     ['integer', -0],
     ['bigint', 2n ** 63n],
+    ['boolean', 1],
+    ['string', 42],
   ]) {
     const cache = new ScanCache(8192);
     const projection = [{ name: 'value', type }];
@@ -367,6 +369,7 @@ test('values that would change in fixed-width storage never produce a lossy cach
     for (let i = 0; i < 2; i++) {
       const [batch] = await Array.fromAsync(cache.wrap(source, {}).scan({ columns: projection }));
       assert.equal(batch.vectors[0].get(0), value);
+      assert.equal(cache.stats().entries, 0);
     }
     assert.equal(cache.stats().pendingBytes, 0);
   }
@@ -395,5 +398,88 @@ test('a mixed scan releases staged numeric buffers when a later batch exceeds th
   assert.equal(cache.stats().pendingBytes, 0);
   await scan.next();
   assert.equal(copies, 64);
+  assert.equal(cache.stats().entries, 0);
+});
+
+test('concurrent dashboard scans reuse packed labels and nullable flags within 512 KiB', async () => {
+  const cache = new ScanCache(1024 * 1024);
+  const projection = [
+    { name: 'region', type: 'string' },
+    { name: 'active', type: 'boolean' },
+    { name: 'cents', type: 'bigint' },
+  ];
+  const labels = [null, '', 'Hà Nội', '東京', '🚲', '__proto__'];
+  const flags = [false, null, true, false, true];
+  let scans = 0;
+  const source = {
+    columns: projection,
+    async *scan() {
+      scans++;
+      for (let start = 0; start < 32768; start += 4096) {
+        const regions = Array.from({ length: 4096 }, (_, i) => labels[(start + i) % labels.length]);
+        const active = Array.from({ length: 4096 }, (_, i) => flags[(start + i) % flags.length]);
+        yield {
+          rowCount: 4096,
+          vectors: [columnVector(regions), columnVector(active), { get: (i) => BigInt(start + i) }],
+        };
+        // The adapter can reuse both buffers after yielding a batch.
+        regions.fill('changed');
+        active.fill(null);
+      }
+    },
+  };
+  const read = () => Array.fromAsync(cache.wrap(source, {}).scan({ columns: projection }));
+  const results = await Promise.all(Array.from({ length: 16 }, read));
+  assert.equal(scans, 1);
+  assert.equal(cache.stats().hits, 15);
+  assert.ok(cache.stats().peakBytes <= 512 * 1024);
+  assert.equal(cache.stats().pendingBytes, 0);
+  let row = 0;
+  for (const { vectors, rowCount } of results[1]) {
+    for (let i = 0; i < rowCount; i++, row++) {
+      assert.equal(vectors[0].get(i), labels[row % labels.length]);
+      assert.equal(vectors[1].get(i), flags[row % flags.length]);
+      assert.equal(vectors[2].get(i), BigInt(row));
+    }
+  }
+  assert.equal(row, 32768);
+});
+
+test('dictionary codes preserve the last distinct string across width boundaries', async () => {
+  for (const rowCount of [255, 256, 65535, 65536]) {
+    const cache = new ScanCache(8 * 1024 * 1024, 8 * 1024 * 1024);
+    const columns = [{ name: 'label', type: 'string' }];
+    const source = {
+      columns,
+      async *scan() {
+        yield { rowCount, vectors: [{ get: (i) => String(i) }] };
+      },
+    };
+    const read = () => Array.fromAsync(cache.wrap(source, {}).scan({ columns }));
+    await read();
+    const [batch] = await read();
+    assert.equal(cache.stats().hits, 1);
+    for (let i = 0; i < rowCount; i++) assert.equal(batch.vectors[0].get(i), String(i));
+  }
+});
+
+test('a dictionary that grows past the limit drops the entire staged scan', async () => {
+  const cache = new ScanCache(8192, 4096);
+  const columns = [{ name: 'label', type: 'string' }];
+  const source = {
+    columns,
+    async *scan() {
+      yield { rowCount: 128, vectors: [{ get: () => 'shared' }] };
+      yield { rowCount: 128, vectors: [{ get: (i) => 'distinct-' + i }] };
+      yield { rowCount: 128, vectors: [{ get: () => 'tail' }] };
+    },
+  };
+  const scan = cache.wrap(source, {}).scan({ columns });
+  await scan.next();
+  await scan.next();
+  assert.ok(cache.stats().pendingBytes > 0);
+  assert.equal((await scan.next()).value.vectors[0].get(0), 'tail');
+  assert.equal(cache.stats().pendingBytes, 0);
+  assert.equal((await scan.next()).done, true);
   assert.equal(cache.stats().entries, 0);
 });

@@ -44,7 +44,52 @@ function scanKey(generation: number, request: ScanRequest) {
 
 const numeric = { integer: Int32Array, bigint: BigInt64Array, double: Float64Array };
 type NumericStorage = (typeof numeric)[keyof typeof numeric];
-type Layout = readonly (NumericStorage | undefined)[];
+type Layout = readonly (NumericStorage | 'string' | 'boolean' | undefined)[];
+
+// Zero is reserved for null. Size for the worst case of one distinct label per row.
+function stringCodes(rows: number) {
+  return rows <= 255 ? Uint8Array : rows <= 65535 ? Uint16Array : Uint32Array;
+}
+
+function copyStrings(
+  vector: ColumnVector,
+  rows: number,
+  entry: Entry,
+  budget: number,
+): ColumnVector | undefined {
+  const Codes = stringCodes(rows);
+  const codes = new Codes(rows);
+  const labels: (string | null)[] = [null];
+  const ids = new Map<string, number>();
+  for (let i = 0; i < rows; i++) {
+    const value = vector.get(i);
+    if (value === null) continue;
+    if (typeof value !== 'string') return;
+    let id = ids.get(value);
+    if (id === undefined) {
+      // Charge for the dictionary slot, string header and UTF-16 payload.
+      entry.bytes += 48 + value.length * 2;
+      if (entry.bytes > budget) return;
+      id = labels.length;
+      labels.push(value);
+      ids.set(value, id);
+    }
+    codes[i] = id;
+  }
+  const dictionary = columnVector(labels);
+  return { get: (i) => dictionary.get(codes[i]!) };
+}
+
+function copyBooleans(vector: ColumnVector, rows: number): ColumnVector | undefined {
+  const codes = new Uint8Array(rows);
+  for (let i = 0; i < rows; i++) {
+    const value = vector.get(i);
+    if (value === null) continue;
+    if (typeof value !== 'boolean') return;
+    codes[i] = value ? 2 : 1;
+  }
+  return { get: (i) => (codes[i] === 0 ? null : codes[i] === 2) };
+}
 
 function copyNumeric(vector: ColumnVector, rows: number, Storage: NumericStorage): ColumnVector | undefined {
   const values = new Storage(rows);
@@ -81,17 +126,22 @@ function capture(entry: Entry, batch: SqlColumnBatch, layout: Layout, budget: nu
   entry.bytes += 128;
   for (let i = 0; i < vectors.length; i++) {
     const Storage = packed && layout[i];
-    // Include both array wrappers and a possible null bitmap.
-    entry.bytes += Storage
-      ? 512 + Storage.BYTES_PER_ELEMENT * rowCount + Math.ceil(rowCount / 8)
-      : 128 + 32 * rowCount;
+    if (!Storage) entry.bytes += 128 + 32 * rowCount;
+    else if (Storage === 'string') entry.bytes += 512 + stringCodes(rowCount).BYTES_PER_ELEMENT * rowCount;
+    else if (Storage === 'boolean') entry.bytes += 512 + rowCount;
+    else entry.bytes += 512 + Storage.BYTES_PER_ELEMENT * rowCount + Math.ceil(rowCount / 8);
   }
   if (entry.bytes > budget) return false;
   const copied: ColumnVector[] = [];
   for (const [index, vector] of vectors.entries()) {
     const Storage = packed && layout[index];
     if (Storage) {
-      const copy = copyNumeric(vector, rowCount, Storage);
+      const copy =
+        Storage === 'string'
+          ? copyStrings(vector, rowCount, entry, budget)
+          : Storage === 'boolean'
+            ? copyBooleans(vector, rowCount)
+            : copyNumeric(vector, rowCount, Storage);
       if (!copy) return false;
       copied.push(copy);
       continue;
@@ -208,9 +258,10 @@ export class ScanCache {
       return;
     }
 
-    const layout = request.columns.map(({ type }) =>
-      type === 'integer' || type === 'bigint' || type === 'double' ? numeric[type] : undefined,
-    );
+    const layout: Layout = request.columns.map(({ type }) => {
+      if (type === 'string' || type === 'boolean') return type;
+      return type === 'integer' || type === 'bigint' || type === 'double' ? numeric[type] : undefined;
+    });
     const fill = order !== undefined && !pending ? this.#startFill(key, order) : undefined;
     const release = () => {
       this.#discard(entry);

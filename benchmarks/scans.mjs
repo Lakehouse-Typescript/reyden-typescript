@@ -5,22 +5,30 @@ import { join } from 'node:path';
 import { createTable, s } from 'delta-typescript';
 import { Reyden } from 'reyden-typescript';
 
-const rows = Number(process.argv[2] ?? 32768);
+const args = process.argv.slice(2);
+const labels = args.includes('--labels');
+const rows = Number(args.find((arg) => arg !== '--labels') ?? 32768);
 const iterations = 15;
-const sql = 'SELECT store_id, sum(cents), count(*) FROM orders GROUP BY store_id ORDER BY store_id';
+const keys = labels ? 'region, active' : 'store_id';
+const sql = `SELECT ${keys}, sum(cents), count(*) FROM orders GROUP BY ${keys} ORDER BY ${keys}`;
+const region = (id) => 'region-' + String(Math.floor(id / 2)).padStart(2, '0');
 const root = await mkdtemp(join(tmpdir(), 'reyden-scans-'));
 try {
-  const table = await createTable(root, s.struct({ store_id: s.integer(), cents: s.long() }));
+  const fields = labels ? { region: s.string(), active: s.boolean() } : { store_id: s.integer() };
+  const table = await createTable(root, s.struct({ ...fields, cents: s.long() }));
   const totals = Array.from({ length: 64 }, (_, id) => [id, 0n, 0n]);
   const orders = Array.from({ length: rows }, (_, i) => {
     const store_id = i % totals.length;
     const cents = BigInt(1 + ((i * 13) % 7919));
     totals[store_id][1] += cents;
     totals[store_id][2]++;
+    if (labels) return { region: region(store_id), active: store_id % 2 === 1, cents };
     return { store_id, cents };
   });
   const db = new Reyden().registerDelta('orders', await table.append(orders));
-  const expected = totals.filter(([, , count]) => count);
+  const expected = totals
+    .filter(([, , count]) => count)
+    .map(([id, cents, count]) => (labels ? [region(id), id % 2 === 1, cents, count] : [id, cents, count]));
   const first = await db.query(sql);
   assert.deepEqual(first.rows, expected);
   const times = [];
@@ -33,6 +41,7 @@ try {
   console.log(
     JSON.stringify({
       rows,
+      keys,
       iterations,
       firstMs: first.elapsedMs,
       medianMs: times[Math.floor(iterations / 2)],

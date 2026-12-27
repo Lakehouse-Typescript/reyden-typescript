@@ -148,10 +148,13 @@ format adapters. By default SQL expressions run on every query.
 independently. `db.stats()` reports queue depth, cache hits, misses and evictions.
 A reader that reuses a completed scan counts as a hit.
 
-Numeric batches of at least 32 rows use typed arrays. The cache budgets
-4 bytes per integer and 8 per bigint or double, plus a null bitmap and
-batch and vector overhead. If a value cannot be stored exactly, the scan
-continues without caching it.
+For batches of at least 32 rows, the cache uses typed arrays. Integers cost
+4 bytes per row and bigints or doubles cost 8, plus a null bitmap. Booleans
+use one byte per row, including a code for null. Each string column stores
+distinct labels once per batch and uses 1, 2 or 4 bytes per row for their
+codes. The estimate includes batch and vector overhead. If a value cannot
+be stored exactly or a dictionary exceeds the budget, the scan continues
+without caching it.
 
 Use `db.stats().cache` to size the cache. `bytes` covers completed entries,
 `pendingBytes` covers copies in progress, and `peakBytes` records the largest
@@ -380,6 +383,9 @@ orders by store. The benchmark checks the totals on the first query and
 15 repeats against the same snapshot. It reports the first query separately
 from the repeats, along with scan hits and estimated bytes. Pass a row count
 to change the projection size, for example `node benchmarks/scans.mjs 4096`.
+Run `node benchmarks/scans.mjs --labels` to group the same orders by a
+string region and a boolean flag. Both workloads produce 64 groups at the
+default row count.
 
 ### Benchmark a live dashboard
 
