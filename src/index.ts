@@ -5,6 +5,7 @@ import {
   type SqlLimits,
   type QueryExecutionOptions,
   type QueryResult,
+  type QueryStream,
   type SqlRow,
   type TableProviderWithCapabilities,
   type PlanStep,
@@ -48,12 +49,15 @@ export interface WarehouseOptions {
   readonly timeoutMs?: number;
   readonly metadataTtlMs?: number;
   readonly cacheBytes?: number;
+  readonly cacheEntryBytes?: number;
   readonly limits?: SqlLimits;
 }
 
 export interface QueryOptions extends QueryExecutionOptions {
   readonly timeoutMs?: number;
   readonly fresh?: boolean;
+  /** Only these registered tables are visible to the SQL planner. */
+  readonly allowedTables?: readonly string[];
 }
 
 export interface WatchOptions extends Omit<QueryOptions, 'fresh'> {
@@ -114,13 +118,14 @@ export class Reyden {
   readonly #tables = new Map<string, TableBinding>();
   readonly #scheduler: Scheduler;
   readonly #cache: ScanCache;
+  #cacheEpoch = 0;
   readonly #ttl: number;
   readonly #timeout: number;
   readonly #limits: SqlLimits;
 
   constructor(options: WarehouseOptions = {}) {
     this.#scheduler = new Scheduler(options.concurrency ?? 8, options.maxQueued ?? 256);
-    this.#cache = new ScanCache(options.cacheBytes ?? 16 * 1024 * 1024);
+    this.#cache = new ScanCache(options.cacheBytes ?? 16 * 1024 * 1024, options.cacheEntryBytes);
     this.#ttl = integer('metadataTtlMs', options.metadataTtlMs ?? 0);
     this.#timeout = integer('timeoutMs', options.timeoutMs ?? 60_000, 1, 2_147_483_647);
     validateSqlLimits(options.limits);
@@ -143,6 +148,7 @@ export class Reyden {
   }
 
   clearCache(): void {
+    this.#cacheEpoch++;
     this.#cache.clear();
   }
 
@@ -152,6 +158,31 @@ export class Reyden {
 
   async query(sql: string, options: QueryOptions = {}): Promise<Result> {
     return this.#run(options, (signal, timing) => this.#collect(sql, options, signal, timing, new Map()));
+  }
+
+  /** @internal Consume rows immediately, sharing cold scans under one warehouse deadline. */
+  async consume<T>(
+    sql: string,
+    options: QueryOptions,
+    read: (stream: QueryStream, signal: AbortSignal, snapshotKey: () => string) => Promise<T>,
+  ) {
+    return this.#run(options, async (signal) => {
+      const epoch = this.#cacheEpoch;
+      const views = new Map<string, View>();
+      const { value, snapshots } = await this.#prepare(
+        options,
+        signal,
+        (session) => session.stream(sql, { ...options, signal }),
+        { views },
+      );
+      try {
+        return await read(value, signal, () =>
+          JSON.stringify([epoch, Object.keys(snapshots).map((name) => [name, views.get(name)!.identity])]),
+        );
+      } finally {
+        await value.rows.return();
+      }
+    });
   }
 
   /** Emit the first result, then refresh on changes to the referenced live tables. */
@@ -178,7 +209,7 @@ export class Reyden {
       for (;;) {
         await sleep(interval, undefined, { signal: options.signal });
         const update = await this.#run(read, async (signal, timing) => {
-          const next = await Promise.all(live.map((name) => this.#tables.get(name)!.resolve(signal)));
+          const next = await Promise.all(live.map((name) => this.#tables.get(name)!.resolve(signal, true)));
           let changed = false;
           for (const [index, name] of live.entries()) {
             if (views.get(name) !== next[index]) changed = true;
@@ -317,6 +348,10 @@ export class Reyden {
     const reader: ScanReader | undefined = streaming ? undefined : {};
     const cache = this.#cache;
     const tables = new Map(this.#tables);
+    if (options.allowedTables !== undefined) {
+      const allowed = new Set(options.allowedTables.map((name) => name.toLowerCase()));
+      for (const name of tables.keys()) if (!allowed.has(name)) tables.delete(name);
+    }
     for (const [name, binding] of tables) {
       const cached = binding.cached(options.fresh ? 0 : this.#ttl);
       if (cached && !views.has(name)) views.set(name, cached);
@@ -345,7 +380,7 @@ export class Reyden {
         return { value: await open(session), snapshots };
       } catch (error) {
         if (!(error instanceof NeedsSnapshot) || views.has(error.name)) throw error;
-        views.set(error.name, await tables.get(error.name)!.resolve(signal));
+        views.set(error.name, await tables.get(error.name)!.resolve(signal, options.fresh));
       }
     }
   }

@@ -16,7 +16,7 @@ test('inline values preserve temporal precision, binary bytes and special floats
       Infinity,
     ],
   });
-  const encoded = encodeResult(result, 1, '/test', 1);
+  const encoded = await encodeResult(result, 1, '/test', 1);
   assert.deepEqual(JSON.parse(encoded.data[0]).data_array, [
     [
       '2024-02-29',
@@ -31,11 +31,11 @@ test('inline values preserve temporal precision, binary bytes and special floats
   ]);
 });
 
-test('inline limits count UTF-8 bytes across chunks and stop before encoding the rest', () => {
+test('inline limits count UTF-8 bytes across chunks and stop before encoding the rest', async () => {
   const value = '🛶'.repeat(256 * 1024);
   const rows = Array.from({ length: 16 }, () => [value]);
   const result = { columns: [{ name: 'label', type: 'string' }], rows };
-  const small = encodeResult(result, 2, '/test', 3);
+  const small = await encodeResult(result, 2, '/test', 3);
   assert.equal(
     small.bytes,
     Buffer.byteLength(small.manifest) + small.data.reduce((size, data) => size + Buffer.byteLength(data), 0),
@@ -47,6 +47,6 @@ test('inline limits count UTF-8 bytes across chunks and stop before encoding the
     },
   });
   for (const chunkSize of [4, 100]) {
-    assert.throws(() => encodeResult(result, chunkSize, '/test', 17), InlineLimitError);
+    await assert.rejects(encodeResult(result, chunkSize, '/test', 17), InlineLimitError);
   }
 });

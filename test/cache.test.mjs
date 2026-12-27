@@ -12,7 +12,7 @@ function setup(scan, budget = 4096) {
   const source = { columns, scan };
   const read = (reader = {}, signal) => cache.wrap(source, reader).scan({ columns, signal });
   const values = (reader, signal) => Array.fromAsync(read(reader, signal), (b) => b.vectors[0].get(0));
-  const stream = () => cache.wrap(source).scan({ columns });
+  const stream = (signal) => cache.wrap(source).scan({ columns, signal });
   return { cache, read, values, stream };
 }
 
@@ -214,4 +214,80 @@ test('runtime filters, ranked partitions and complex projections pass through', 
   }
   assert.equal(scans, 6);
   assert.equal(cache.stats().entries, 0);
+});
+
+test('paused copies share one cache budget and release it on abort, close and clear', async () => {
+  let copies = 0;
+  const { cache, read, stream } = setup(async function* () {
+    yield {
+      rowCount: 4,
+      vectors: [
+        {
+          get: (index) => {
+            copies++;
+            return index;
+          },
+        },
+      ],
+    };
+    yield batch(4);
+  }, 1024);
+  const controllers = Array.from({ length: 32 }, () => new AbortController());
+  const scans = controllers.map((c) => stream(c.signal));
+  const pause = async (cursor) => {
+    await cursor.next();
+    await cursor.next();
+  };
+  await Promise.all(scans.map(pause));
+  assert.equal(copies, 4);
+  const { bytes, pendingBytes, peakBytes } = cache.stats();
+  assert.equal(bytes, 0);
+  assert.ok(pendingBytes > 0 && pendingBytes <= 1024);
+  assert.equal(peakBytes, pendingBytes);
+  controllers[0].abort();
+  assert.equal(cache.stats().pendingBytes, 0);
+  await Promise.all(scans.map((scan) => scan.return()));
+
+  for (const action of ['return', 'clear']) {
+    const scan = read();
+    await pause(scan);
+    assert.equal(cache.stats().pendingBytes, pendingBytes);
+    if (action === 'clear') cache.clear();
+    else await scan.return();
+    assert.equal(cache.stats().pendingBytes, 0);
+    await scan.return();
+    assert.equal(cache.stats().entries, 0);
+  }
+});
+
+test('a failed fill releases its copied batches before a retry', async () => {
+  let attempts = 0;
+  const { cache, values } = setup(async function* () {
+    yield batch(1);
+    if (++attempts === 1) throw new Error('interrupted');
+    yield batch(2);
+  }, 1024);
+  await assert.rejects(values(), /interrupted/);
+  assert.equal(cache.stats().pendingBytes, 0);
+  assert.deepEqual(await values(), [1, 2]);
+  assert.equal(cache.stats().pendingBytes, 0);
+  assert.ok(cache.stats().peakBytes <= 1024);
+  assert.equal(cache.stats().bytes, cache.stats().peakBytes);
+});
+
+test('the per-entry limit controls reuse within the shared budget', async (t) => {
+  const { engine } = await fixture(t);
+  for (const [cacheBytes, cacheEntryBytes, hits] of [
+    [4096, 512, 0],
+    [4096, 1024, 1],
+    [512, 4096, 0],
+  ]) {
+    const db = engine({ cacheBytes, cacheEntryBytes });
+    const read = () => db.query('select cost from events order by cost');
+    assert.deepEqual((await read()).rows, [[11n], [19n]]);
+    assert.deepEqual((await read()).rows, [[11n], [19n]]);
+    assert.equal(db.stats().cache.hits, hits);
+    assert.ok(db.stats().cache.peakBytes <= Math.min(cacheBytes, cacheEntryBytes));
+  }
+  assert.throws(() => engine({ cacheEntryBytes: 0 }), /cacheEntryBytes/);
 });

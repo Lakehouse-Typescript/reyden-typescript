@@ -2,7 +2,7 @@ import { openTable, type DeltaTable } from 'delta-typescript';
 import { deltaSource } from 'delta-typescript/sql';
 import { LocalTable, type IcebergTable } from 'iceberg-typescript/table';
 import { icebergSource, type TableProviderWithCapabilities } from 'iceberg-sql';
-import { integer, waitFor } from './scheduler.js';
+import { integer, Waiters } from './scheduler.js';
 
 export type IcebergInput = string | URL | IcebergTable<string | undefined>;
 export type DeltaInput =
@@ -80,7 +80,8 @@ export class TableBinding {
   readonly live: boolean;
   readonly #load: () => Promise<Loaded>;
   #current?: Loaded;
-  #pending: Promise<Loaded> | undefined;
+  #running: Waiters<Loaded> | undefined;
+  #next: Waiters<Loaded> | undefined;
   #checked = 0;
 
   constructor(live: boolean, load: () => Promise<Loaded>) {
@@ -92,19 +93,35 @@ export class TableBinding {
     if (!this.live || performance.now() - this.#checked < ttl) return this.#current;
   }
 
-  async resolve(signal: AbortSignal) {
+  async resolve(signal: AbortSignal, fresh = false) {
     signal.throwIfAborted();
-    this.#pending ??= this.#load()
-      .then((next) => {
-        this.#checked = performance.now();
-        if (this.#current?.identity !== next.identity) {
-          this.#current = next;
-        }
-        return this.#current;
-      })
-      .finally(() => {
-        this.#pending = undefined;
-      });
-    return waitFor(this.#pending, signal);
+    if (this.#running && !(fresh && this.live)) return this.#running.wait(signal);
+    // A fresh reader may share a check that has yet to start. Serialize checks
+    // so a slow read can never overwrite a more recent view.
+    if (!this.#next) {
+      this.#next = new Waiters<Loaded>();
+      if (!this.#running) queueMicrotask(() => void this.#refresh());
+    }
+    return this.#next.wait(signal);
+  }
+
+  async #refresh() {
+    while (this.#next) {
+      const readers = this.#next;
+      this.#next = undefined;
+      if (!readers.size) return;
+      this.#running = readers;
+      const started = performance.now();
+      try {
+        const next = await this.#load();
+        this.#checked = started;
+        if (this.#current?.identity !== next.identity) this.#current = next;
+        readers.settle({ value: this.#current });
+      } catch (error) {
+        readers.settle({ error });
+      } finally {
+        this.#running = undefined;
+      }
+    }
   }
 }

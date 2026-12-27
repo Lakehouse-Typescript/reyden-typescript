@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 import { parseArgs } from 'node:util';
 import { once } from 'node:events';
+import { IcebergTable } from 'iceberg-typescript/table';
 import { Reyden, type WarehouseOptions } from './index.js';
-import { createReydenServer } from './http.js';
+import { bearerToken, createReydenServer } from './http.js';
 import { json } from './response.js';
 import { integer } from './scheduler.js';
 
@@ -12,11 +13,14 @@ reyden explain --delta orders=/lake/orders --sql 'SELECT count(*) FROM orders'
 reyden serve --iceberg stores=/lake/stores --delta orders=/lake/orders --port 8080
 
 Repeat --iceberg NAME=PATH and --delta NAME=PATH for each table.
+Use --iceberg-metadata NAME=FILE for a committed local Iceberg metadata file.
 Add --version NAME=ID to pin an Iceberg snapshot or Delta version.
 Use --params '[42]' for positional SQL parameters ($1, $2, ...).
 Use --timeout-ms for each statement and --cache-bytes for scan caching.
+Use --cache-entry-bytes to cap each projected scan (default 524288).
 Set --metadata-ttl-ms for repeated reads (default 0).
 With serve, tune --concurrency and --max-queued.
+Use --token-env NAME to require the bearer token stored in that environment variable.
 With explain, add --analyze to execute and profile the query.
 The server listens on 127.0.0.1 and uses warehouse ID local.`;
 
@@ -37,16 +41,19 @@ async function main() {
     options: {
       help: { type: 'boolean', short: 'h' },
       iceberg: { type: 'string', multiple: true },
+      'iceberg-metadata': { type: 'string', multiple: true },
       delta: { type: 'string', multiple: true },
       version: { type: 'string', multiple: true },
       sql: { type: 'string', short: 'e' },
       params: { type: 'string' },
       port: { type: 'string' },
+      'token-env': { type: 'string' },
       analyze: { type: 'boolean' },
       concurrency: { type: 'string' },
       'max-queued': { type: 'string' },
       'timeout-ms': { type: 'string' },
       'cache-bytes': { type: 'string' },
+      'cache-entry-bytes': { type: 'string' },
       'metadata-ttl-ms': { type: 'string' },
       'interval-ms': { type: 'string' },
     },
@@ -58,13 +65,14 @@ async function main() {
   if (values['interval-ms'] !== undefined && command !== 'watch')
     throw new TypeError('Use --interval-ms with watch');
   if (values.analyze && command !== 'explain') throw new TypeError('Use --analyze with explain');
-  for (const key of ['port', 'concurrency', 'max-queued'] as const) {
+  for (const key of ['port', 'concurrency', 'max-queued', 'token-env'] as const) {
     if (values[key] !== undefined && command !== 'serve') throw new TypeError(`Use --${key} with serve`);
   }
   const settings = {
     'metadata-ttl-ms': 'metadataTtlMs',
     'timeout-ms': 'timeoutMs',
     'cache-bytes': 'cacheBytes',
+    'cache-entry-bytes': 'cacheEntryBytes',
     concurrency: 'concurrency',
     'max-queued': 'maxQueued',
   } as const satisfies Record<string, keyof WarehouseOptions>;
@@ -80,22 +88,36 @@ async function main() {
     if (!/^\d+$/.test(id) || versions.has(name)) throw new TypeError(`Invalid version: ${spec}`);
     versions.set(name, BigInt(id));
   }
-  for (const format of ['iceberg', 'delta'] as const) {
+  for (const format of ['iceberg', 'iceberg-metadata', 'delta'] as const) {
     for (const spec of values[format] ?? []) {
       const [name, path] = split(spec);
       const id = versions.get(name);
       versions.delete(name);
-      if (format === 'iceberg') db.registerIceberg(name, path, id === undefined ? {} : { snapshotId: id });
-      else db.registerDelta(name, path, id === undefined ? {} : { version: id });
+      if (format === 'delta') {
+        db.registerDelta(name, path, id === undefined ? {} : { version: id });
+      } else {
+        const table = format === 'iceberg-metadata' ? await IcebergTable.fromMetadata(path) : path;
+        db.registerIceberg(name, table, id === undefined ? {} : { snapshotId: id });
+      }
     }
   }
   if (versions.size) throw new TypeError('Each --version requires a matching table');
   if (command === 'serve') {
     if (values.sql !== undefined || values.params !== undefined)
       throw new TypeError('Supply SQL and parameters in the HTTP request');
-    const server = createReydenServer(db);
+    const variable = values['token-env'];
+    if (variable !== undefined && !/^[A-Za-z_]\w*$/.test(variable))
+      throw new TypeError('Expected a variable name for --token-env');
+    const server = createReydenServer(
+      db,
+      variable === undefined ? {} : { authenticate: bearerToken(process.env[variable] ?? '') },
+    );
     server.listen(integer('port', numeric('port', values.port ?? '8080'), 0, 65535), '127.0.0.1');
     await once(server, 'listening');
+    // Stop accepting requests and let the current responses finish.
+    const stop = () => server.close();
+    process.once('SIGINT', stop);
+    process.once('SIGTERM', stop);
     const address = server.address();
     if (address && typeof address === 'object') {
       console.log(`http://127.0.0.1:${address.port}/api/2.0/sql/warehouses/local/statements`);

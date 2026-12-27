@@ -21,8 +21,10 @@
     "prepack": "npm run build",
     "test": "npm run build && tsc -p tsconfig.test.json && node --test 'test/*.test.mjs'",
     "demo": "npm run build && node examples/demo.mjs",
-    "format": "prettier --write src test examples",
-    "format:check": "prettier --check src test examples"
+    "bench:dashboards": "npm run build && node benchmarks/dashboards.mjs",
+    "bench:http": "npm run build && node benchmarks/http.mjs",
+    "format": "prettier --write src test examples benchmarks",
+    "format:check": "prettier --check src test examples benchmarks"
   },
   "dependencies": {
     "delta-typescript": ">=0.5.0",

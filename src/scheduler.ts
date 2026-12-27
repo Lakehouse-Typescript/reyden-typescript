@@ -13,14 +13,35 @@ export function integer(name: string, value: number, min = 0, max = Number.MAX_S
   return value;
 }
 
-// Each reader can stop waiting while others finish the shared operation.
-export function waitFor<T>(pending: Promise<T>, signal: AbortSignal): Promise<T> {
-  signal.throwIfAborted();
-  return new Promise((resolve, reject) => {
-    const abort = () => reject(signal.reason);
-    signal.addEventListener('abort', abort, { once: true });
-    pending.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
-  });
+// Canceled readers detach immediately, even if the underlying I/O stalls.
+export class Waiters<T> {
+  readonly #readers = new Set<(result: { value: T } | { error: unknown }) => void>();
+
+  get size() {
+    return this.#readers.size;
+  }
+
+  wait(signal?: AbortSignal): Promise<T> {
+    return new Promise((resolve, reject) => {
+      signal?.throwIfAborted();
+      const abort = () => {
+        this.#readers.delete(finish);
+        reject(signal!.reason);
+      };
+      const finish = (result: { value: T } | { error: unknown }) => {
+        signal?.removeEventListener('abort', abort);
+        if ('error' in result) reject(result.error);
+        else resolve(result.value);
+      };
+      this.#readers.add(finish);
+      signal?.addEventListener('abort', abort, { once: true });
+    });
+  }
+
+  settle(result: { value: T } | { error: unknown }) {
+    for (const finish of this.#readers) finish(result);
+    this.#readers.clear();
+  }
 }
 
 export class Scheduler {

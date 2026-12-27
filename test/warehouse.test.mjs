@@ -289,3 +289,36 @@ test('a pinned Delta handle can select an earlier version and a fixed watch ends
   assert.deepEqual(updates[0].rows, [[0n]]);
   assert.throws(() => db.registerDelta('negative', delta, { version: -1n }), RangeError);
 });
+
+test(
+  'canceling an active Delta scan leaves its dashboard readers one replacement',
+  { timeout: 5000 },
+  async (t) => {
+    const { delta } = await fixture(t);
+    const started = Promise.withResolvers();
+    const scan = delta.scanColumnar.bind(delta);
+    let scans = 0;
+    t.mock.method(delta, 'scanColumnar', async function* (options) {
+      if (++scans === 1) {
+        started.resolve();
+        await new Promise((resolve) => options.signal.addEventListener('abort', resolve, { once: true }));
+        options.signal.throwIfAborted();
+      }
+      yield* scan(options);
+    });
+    const db = new Reyden({ concurrency: 8 }).registerDelta('events', delta);
+    const sql = 'select sum(cost) from events';
+    const controller = new AbortController();
+    const first = db.query(sql, { signal: controller.signal });
+    await started.promise;
+    const readers = Promise.all(Array.from({ length: 7 }, () => db.query(sql)));
+    await new Promise(setImmediate);
+    assert.equal(db.stats().running, 8);
+    controller.abort();
+    await assert.rejects(first, { name: 'AbortError' });
+    for (const result of await readers) assert.deepEqual(result.rows, [[30n]]);
+    assert.equal(scans, 2);
+    assert.equal(db.stats().cache.hits, 6);
+    assert.equal(db.stats().running, 0);
+  },
+);
