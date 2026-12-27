@@ -23,6 +23,7 @@
     "demo": "npm run build && node examples/demo.mjs",
     "bench:dashboards": "npm run build && node benchmarks/dashboards.mjs",
     "bench:http": "npm run build && node benchmarks/http.mjs",
+    "bench:statements": "npm run build && node benchmarks/statements.mjs",
     "format": "prettier --write src test examples benchmarks",
     "format:check": "prettier --check src test examples benchmarks"
   },

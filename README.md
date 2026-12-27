@@ -340,6 +340,9 @@ include the encoded chunks and manifest. Exceeding a server budget reports
 | `maxResultBytes` | 64 MiB | Encoded results in progress and retained for polling |
 
 The server evicts completed statements in completion order to make room.
+If a byte reservation cannot fit alongside active queries even after all
+retained results are removed, the server rejects that reservation without
+evicting any pages for it.
 `GET /metrics` includes a `statements` object with active, waiting request and retained counts,
 retained `bytes`, `pendingBytes`, combined `peakBytes`, and eviction, expiry
 and rejection counts. The `reused` counter records dashboard result hits.
@@ -413,5 +416,10 @@ For a bounded heap run, build first and run
 Run `npm run bench:http -- --share --burst` to have all 128 clients request
 the same store range, changing the range each round. The benchmark checks
 that eight executions serve 1,024 requests and verifies every page.
+
+Run `npm run bench:statements` to measure admission, dashboard reuse and
+eviction in isolation. It fills 128, 1,024 and 8,192 statement slots and
+reports the median time for 1,024 cache hits across seven rounds at each
+capacity. These timings exclude SQL execution and HTTP traffic.
 
 [Apache License 2.0](LICENSE)
