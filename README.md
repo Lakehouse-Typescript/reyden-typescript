@@ -10,6 +10,8 @@ It uses `iceberg-sql` for planning and execution, `iceberg-typescript` for Icebe
 snapshots, and `delta-typescript` for Delta log versions. Reyden handles query
 admission, snapshot selection, scan caching, live results, and statement delivery.
 
+[Live dashboard](#try-a-live-dashboard) · [Demo source](examples/demo.mjs) · [Query your tables](#query-your-tables) · [CLI](#cli) · [Serve an application](#serve-a-local-application) · [Development](#development)
+
 ## Try a live dashboard
 
 Use Node.js 22.15 or later. From the project directory, run
@@ -145,8 +147,8 @@ generation. After an exact miss, Reyden checks up to eight completed scans
 of the same generation with the same pushed filter. If one contains all
 requested columns with matching names and types, Reyden reuses its vectors
 in the requested order. For example, a cached scan of `store_id, cents`
-can serve `SELECT SUM(cents) FROM orders` without retaining another copy.
-Reyden never combines columns from separate scans.
+can serve `SELECT SUM(cents) FROM orders` using the same vectors.
+Every column in a cache hit comes from a single scan.
 
 Concurrent queries can share a matching scan as soon as it
 completes. If the first scan fails or stops early, waiting queries can share one
@@ -167,9 +169,8 @@ per row. Bigints can also use 8 bytes and always replay as JavaScript
 only when the batch contains nulls in that column. Booleans use one byte
 per row, including a code for null. Each string column stores
 distinct labels once per batch and uses 1, 2 or 4 bytes per row for their
-codes. The estimate includes batch and vector overhead. If a value cannot
-be stored exactly or a dictionary exceeds the budget, the scan continues
-without caching it.
+codes. The estimate includes batch and vector overhead. The cache stores a scan only when every value fits exactly and each
+dictionary fits the budget. Other scans continue directly from the source.
 
 Use `db.stats().cache` to size the cache. `bytes` covers completed entries,
 `pendingBytes` covers copies in progress, and `peakBytes` records the largest
@@ -358,9 +359,9 @@ include the encoded chunks and manifest. Exceeding a server budget reports
 | `maxResultBytes` | 64 MiB | Encoded results in progress and retained for polling |
 
 The server evicts completed statements in completion order to make room.
-If a byte reservation cannot fit alongside active queries even after all
-retained results are removed, the server rejects that reservation without
-evicting any pages for it.
+Before evicting pages, the server checks the space available after reclaiming
+all retained results. If active queries still leave too little room for a
+reservation, the server declines it and keeps the pages intact.
 `GET /metrics` includes a `statements` object with active, waiting request and retained counts,
 retained `bytes`, `pendingBytes`, combined `peakBytes`, and eviction, expiry
 and rejection counts. The `reused` counter records dashboard result hits.

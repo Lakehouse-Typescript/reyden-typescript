@@ -6,13 +6,16 @@
   "license": "Apache-2.0",
   "type": "module",
   "engines": { "node": ">=22.15.0" },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "exports": {
     "./errors": {
       "types": "./dist/error-catalog.d.ts",
       "default": "./dist/error-catalog.js"
     },
     ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" },
-    "./http": { "types": "./dist/http.d.ts", "default": "./dist/http.js" }
+    "./http": { "types": "./dist/http.d.ts", "default": "./dist/http.js" },
+    "./package.json": "./package.json"
   },
   "bin": {
     "reyden": "dist/cli.js",
