@@ -237,7 +237,7 @@ export class Reyden {
     options: QueryOptions,
     close: AbortSignal,
   ): AsyncGenerator<SqlRow, void, unknown> {
-    const signal = this.#signal(options);
+    const { signal, check } = this.#deadline(options);
     let admitted = false;
     const release = () => {
       if (admitted) this.#scheduler.leave();
@@ -246,6 +246,7 @@ export class Reyden {
     try {
       await this.#scheduler.enter(signal);
       admitted = true;
+      check();
       const { value } = await this.#prepare(
         options,
         signal,
@@ -257,11 +258,15 @@ export class Reyden {
       const abort = () => {
         void value.rows.return().then(release, release);
       };
-      signal.throwIfAborted();
+      check();
       signal.addEventListener('abort', abort, { once: true });
       try {
-        yield* value.rows;
-        signal.throwIfAborted();
+        for await (const row of value.rows) {
+          check();
+          yield row;
+          check();
+        }
+        check();
       } finally {
         signal.removeEventListener('abort', abort);
       }
@@ -272,19 +277,29 @@ export class Reyden {
     }
   }
 
-  #signal(options: QueryOptions) {
+  #deadline(options: QueryOptions) {
+    const started = performance.now();
     const ms = integer('timeoutMs', options.timeoutMs ?? this.#timeout, 1, 2_147_483_647);
     const timeout = AbortSignal.timeout(ms);
-    return options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+    const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+    // A chain of ready promises can hand off slots and deliver rows before timers run.
+    function check() {
+      signal.throwIfAborted();
+      const elapsed = performance.now() - started;
+      if (elapsed >= ms) throw new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+      return elapsed;
+    }
+    return { signal, started, check };
   }
 
   async #run<T>(options: QueryOptions, run: (signal: AbortSignal, timing: Timing) => Promise<T>): Promise<T> {
-    const started = performance.now();
-    const signal = this.#signal(options);
+    const { signal, started, check } = this.#deadline(options);
     await this.#scheduler.enter(signal);
     try {
-      signal.throwIfAborted();
-      return await run(signal, { started, queueMs: performance.now() - started });
+      const queueMs = check();
+      const result = await run(signal, { started, queueMs });
+      check();
+      return result;
     } finally {
       this.#scheduler.leave();
     }

@@ -155,6 +155,44 @@ test('timeouts cover queued work and release the queue position', async (t) => {
   assert.equal(db.stats().queued, 0);
 });
 
+test('expired waiters skip planning and pass the slot on before timers run', async (t) => {
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  const db = new Reyden({ concurrency: 1 });
+  const held = db.stream('select 1');
+  await held.next();
+  const expired = { timeoutMs: 30_000 };
+  const query = assert.rejects(db.query('invalid sql', expired), { name: 'TimeoutError' });
+  const stream = assert.rejects(db.stream('select 2', expired).next(), { name: 'TimeoutError' });
+  const next = db.query('select 3');
+  assert.equal(db.stats().queued, 3);
+  now += 30_000;
+  await held.return();
+  await Promise.all([query, stream]);
+  assert.deepEqual((await next).rows, [[3]]);
+  assert.equal(db.stats().queued, 0);
+  assert.equal(db.stats().running, 0);
+});
+
+test('a scan that crosses its deadline cannot deliver a result or a stream row', async (t) => {
+  const { delta } = await fixture(t);
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  const scan = delta.scanColumnar.bind(delta);
+  t.mock.method(delta, 'scanColumnar', async function* (options) {
+    for await (const batch of scan(options)) {
+      now += 30_000;
+      yield batch;
+    }
+  });
+  const db = new Reyden({ concurrency: 1, cacheBytes: 0 }).registerDelta('events', delta);
+  const sql = 'select cost from events';
+  await assert.rejects(db.query(sql, { timeoutMs: 30_000 }), { name: 'TimeoutError' });
+  await assert.rejects(db.stream(sql, { timeoutMs: 30_000 }).next(), { name: 'TimeoutError' });
+  assert.equal(db.stats().running, 0);
+  assert.deepEqual((await db.query('select 1')).rows, [[1]]);
+});
+
 test(
   'watch follows both formats, skips unchanged versions and stops on abort',
   { timeout: 30000 },
