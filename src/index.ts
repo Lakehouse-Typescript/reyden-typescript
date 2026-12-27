@@ -1,3 +1,4 @@
+import { hash } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import {
   SqlSession,
@@ -73,6 +74,11 @@ export interface Result extends QueryResult {
 type Timing = { started: number; queueMs: number };
 type View = Awaited<ReturnType<TableBinding['resolve']>>;
 
+// Bound the digest input, the number of statements and the I/O per statement.
+const maxHintSqlLength = 8192;
+const maxHints = 64;
+const maxPrefetchTables = 8;
+
 // Let the SQL planner resolve identifiers and CTE shadowing. Its snapshot hook is
 // synchronous, so a cold binding suspends planning before any scans can run.
 class NeedsSnapshot {
@@ -116,6 +122,7 @@ function cancellable<T>(
 
 export class Reyden {
   readonly #tables = new Map<string, TableBinding>();
+  #hints: Map<string, string[]> | undefined;
   readonly #scheduler: Scheduler;
   readonly #cache: ScanCache;
   #cacheEpoch = 0;
@@ -144,11 +151,13 @@ export class Reyden {
     if (!name.trim() || this.#tables.has(name.toLowerCase()))
       throw new TypeError(`Empty or duplicate table name: ${name}`);
     this.#tables.set(name.toLowerCase(), table);
+    this.#hints = undefined;
     return this;
   }
 
   clearCache(): void {
     this.#cacheEpoch++;
+    this.#hints = undefined;
     this.#cache.clear();
   }
 
@@ -170,6 +179,7 @@ export class Reyden {
       const epoch = this.#cacheEpoch;
       const views = new Map<string, View>();
       const { value, snapshots } = await this.#prepare(
+        sql,
         options,
         signal,
         (session) => session.stream(sql, { ...options, signal }),
@@ -233,6 +243,7 @@ export class Reyden {
     views: Map<string, View>,
   ): Promise<Result> {
     const { value, snapshots } = await this.#prepare(
+      sql,
       options,
       signal,
       (session) => session.query(sql, { ...options, signal }),
@@ -243,7 +254,7 @@ export class Reyden {
 
   async explain(sql: string, options: QueryOptions = {}): Promise<PlanStep> {
     return this.#run(options, async (signal) => {
-      const plan = await this.#prepare(options, signal, (session) =>
+      const plan = await this.#prepare(sql, options, signal, (session) =>
         session.explain(sql, { ...options, signal }),
       );
       return plan.value;
@@ -252,7 +263,7 @@ export class Reyden {
 
   async explainAnalyze(sql: string, options: QueryOptions = {}): Promise<AnalyzedPlanStep> {
     return this.#run(options, async (signal) => {
-      const plan = await this.#prepare(options, signal, (session) =>
+      const plan = await this.#prepare(sql, options, signal, (session) =>
         session.explainAnalyze(sql, { ...options, signal }),
       );
       return plan.value;
@@ -279,6 +290,7 @@ export class Reyden {
       admitted = true;
       check();
       const { value } = await this.#prepare(
+        sql,
         options,
         signal,
         (session) => session.stream(sql, { ...options, signal }),
@@ -336,7 +348,20 @@ export class Reyden {
     }
   }
 
+  #visibleTables(grants: readonly string[] | undefined) {
+    if (grants === undefined) return new Map(this.#tables);
+    if (!Array.isArray(grants)) throw new TypeError('Expected an array of allowed tables');
+    const tables = new Map<string, TableBinding>();
+    for (const grant of grants) {
+      const name = grant.toLowerCase();
+      const binding = this.#tables.get(name);
+      if (binding) tables.set(name, binding);
+    }
+    return tables;
+  }
+
   async #prepare<T>(
+    sql: string,
     options: QueryOptions,
     signal: AbortSignal,
     open: (session: SqlSession) => Promise<T>,
@@ -347,14 +372,32 @@ export class Reyden {
   ) {
     const reader: ScanReader | undefined = streaming ? undefined : {};
     const cache = this.#cache;
-    const tables = new Map(this.#tables);
-    if (options.allowedTables !== undefined) {
-      const allowed = new Set(options.allowedTables.map((name) => name.toLowerCase()));
-      for (const name of tables.keys()) if (!allowed.has(name)) tables.delete(name);
-    }
+    const tables = this.#visibleTables(options.allowedTables);
+    let needsRefresh = false;
     for (const [name, binding] of tables) {
+      if (views.has(name)) continue;
       const cached = binding.cached(options.fresh ? 0 : this.#ttl);
-      if (cached && !views.has(name)) views.set(name, cached);
+      if (cached) views.set(name, cached);
+      else if (binding.live) needsRefresh = true;
+    }
+
+    // A previous plan can tell us which metadata checks to start together.
+    // Keep only names and a digest, and let the planner resolve all names again.
+    // Capture the map so in-flight reads cannot repopulate it after a clear.
+    const hints = (this.#hints ??= new Map<string, string[]>());
+    const key =
+      needsRefresh && sql.length <= maxHintSqlLength
+        ? hash('sha256', Buffer.from(sql, 'utf16le'))
+        : undefined;
+    const names = key && hints.get(key);
+    if (names && names.every((name) => tables.has(name))) {
+      const missing = names.filter((name) => !views.has(name));
+      if (missing.length) {
+        const loaded = await Promise.all(
+          missing.map((name) => tables.get(name)!.resolve(signal, options.fresh)),
+        );
+        for (const [i, name] of missing.entries()) views.set(name, loaded[i]!);
+      }
     }
     for (;;) {
       signal.throwIfAborted();
@@ -377,7 +420,16 @@ export class Reyden {
         );
       }
       try {
-        return { value: await open(session), snapshots };
+        const value = await open(session);
+        if (key) {
+          const used = Object.keys(snapshots);
+          if (used.length <= maxPrefetchTables && used.some((name) => tables.get(name)!.live)) {
+            hints.delete(key);
+            hints.set(key, used);
+            if (hints.size > maxHints) hints.delete(hints.keys().next().value!);
+          }
+        }
+        return { value, snapshots };
       } catch (error) {
         if (!(error instanceof NeedsSnapshot) || views.has(error.name)) throw error;
         views.set(error.name, await tables.get(error.name)!.resolve(signal, options.fresh));

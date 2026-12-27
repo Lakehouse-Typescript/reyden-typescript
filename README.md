@@ -94,6 +94,11 @@ db.registerIceberg('stores_then', '/lake/stores', { snapshotId: 1234567890123456
   .registerDelta('orders_then', '/lake/orders', { version: 7n });
 ```
 
+For repeated SQL, Reyden can check live tables in parallel before planning.
+It remembers a digest of the SQL and the table names from a successful plan.
+Each request still applies its own grants, parameters and freshness settings.
+Registering a table or calling `db.clearCache()` clears these hints.
+
 ### Read a catalog snapshot
 
 For a catalog-managed Iceberg table, use the committed metadata location
