@@ -55,6 +55,11 @@ Use `db.explain(sql, options)` to inspect the plan and `db.explainAnalyze(sql, o
 to execute and profile it. For incremental consumption, iterate over
 `db.stream(sql, options)`. A `break` closes the stream and releases its slot.
 
+`elapsedMs` includes the wait for a concurrency slot. Subtract `queueMs`
+to estimate the time spent after admission. For repeat measurements, keep
+the SQL and parameters fixed and compare `snapshots` to check that both
+runs read the same table versions.
+
 ### Follow commits
 
 ```ts
