@@ -26,7 +26,7 @@ try {
     if (labels) return { region: region(store_id), active: store_id % 2 === 1, cents };
     return { store_id, cents };
   });
-  // In the mixed workload the full scan fits, but three independent copies do not.
+  // At 131,072 numeric rows the mixed workload can retain just one full scan.
   const db = new Reyden(subsets ? { cacheBytes: 512 * 1024 } : {}).registerDelta(
     'orders',
     await table.append(orders),

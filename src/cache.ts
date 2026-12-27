@@ -29,7 +29,16 @@ type Entry = {
 };
 // Bound the work on an exact miss even for tables with many different projections.
 const maxProjectionChecks = 8;
-const scalar = new Set(['integer', 'bigint', 'double', 'boolean', 'string']);
+type NumericType = 'integer' | 'bigint' | 'double';
+type Column = ScanRequest['columns'][number];
+type ScalarColumn = Column & { readonly type: NumericType | 'string' | 'boolean' };
+
+function scalar(column: Column): column is ScalarColumn {
+  const { type } = column;
+  return (
+    type === 'integer' || type === 'bigint' || type === 'double' || type === 'boolean' || type === 'string'
+  );
+}
 
 function dynamic(predicate: ScanPredicate): boolean {
   return predicate.op === 'runtime' || ('predicates' in predicate && predicate.predicates.some(dynamic));
@@ -46,17 +55,13 @@ function scanKey(generation: number, request: ScanRequest) {
   if (
     ('partitionTopN' in request && request.partitionTopN) ||
     (where && dynamic(where)) ||
-    columns.some((c) => !scalar.has(c.type))
+    !columns.every(scalar)
   )
     return;
   const group = where ? JSON.stringify([generation, where], predicateValue) : String(generation);
   const fields = columns.map(({ type, name }) => `${type}:${name}`);
-  return { group, fields, projection: JSON.stringify(fields) };
+  return { group, fields, projection: JSON.stringify(fields), columns };
 }
-
-const numeric = { integer: Int32Array, bigint: BigInt64Array, double: Float64Array };
-type NumericStorage = (typeof numeric)[keyof typeof numeric];
-type Layout = readonly (NumericStorage | 'string' | 'boolean' | undefined)[];
 
 // Zero is reserved for null. Size for the worst case of one distinct label per row.
 function stringCodes(rows: number) {
@@ -103,57 +108,98 @@ function copyBooleans(vector: ColumnVector, rows: number): ColumnVector | undefi
   return { get: (i) => (codes[i] === 0 ? null : codes[i] === 2) };
 }
 
-function copyNumeric(vector: ColumnVector, rows: number, Storage: NumericStorage): ColumnVector | undefined {
-  const values = new Storage(rows);
+function copyNumeric(
+  vector: ColumnVector,
+  rows: number,
+  type: NumericType,
+  entry: Entry,
+  budget: number,
+): ColumnVector | undefined {
+  // Start integers at one byte. Widen only the current batch, without
+  // rereading borrowed vectors or converting large bigints through Number.
+  let values: Int8Array | Int16Array | Int32Array | BigInt64Array | Float64Array =
+    type === 'double' ? new Float64Array(rows) : new Int8Array(rows);
   let nulls: Uint8Array | undefined;
   for (let i = 0; i < rows; i++) {
-    const value = vector.get(i);
+    let value = vector.get(i);
     if (value === null) {
-      nulls ??= new Uint8Array(Math.ceil(rows / 8));
+      if (!nulls) {
+        const size = Math.ceil(rows / 8);
+        entry.bytes += size;
+        if (entry.bytes > budget) return;
+        nulls = new Uint8Array(size);
+      }
       nulls[i >> 3] = nulls[i >> 3]! | (1 << (i & 7));
       continue;
+    }
+    if (type === 'bigint' && !(values instanceof BigInt64Array)) {
+      if (typeof value !== 'bigint') return;
+      if (value < -2147483648n || value > 2147483647n) {
+        entry.bytes += rows * 8 - values.byteLength;
+        if (entry.bytes > budget) return;
+        const wide = new BigInt64Array(rows);
+        for (let j = 0; j < i; j++) wide[j] = BigInt(values[j]!);
+        values = wide;
+      } else {
+        value = Number(value);
+      }
     }
     if (values instanceof BigInt64Array) {
       if (typeof value !== 'bigint') return;
       values[i] = value;
-    } else {
-      if (typeof value !== 'number') return;
-      values[i] = value;
+      if (values[i] !== value) return;
+      continue;
     }
-    // Typed arrays silently wrap out-of-range integers and can lose signed zero.
-    if (!Object.is(values[i], value)) return;
+    if (typeof value !== 'number') return;
+    values[i] = value;
+    if (Object.is(values[i], value)) continue;
+    // Reject fractions, signed zero and values outside the integer domain.
+    if (!Object.is(value, value | 0)) return;
+    const Wide = value >= -32768 && value <= 32767 ? Int16Array : Int32Array;
+    entry.bytes += rows * Wide.BYTES_PER_ELEMENT - values.byteLength;
+    if (entry.bytes > budget) return;
+    values = new Wide(values);
+    values[i] = value;
   }
-  const copied = columnVector(values);
+  const stored = values;
+  const copied =
+    type === 'bigint' && !(stored instanceof BigInt64Array)
+      ? { get: (i: number) => BigInt(stored[i]!) }
+      : columnVector(stored);
   if (!nulls) return copied;
   const mask = nulls;
   return { get: (i) => (mask[i >> 3]! & (1 << (i & 7)) ? null : copied.get(i)) };
 }
 
 // Vectors borrowed from a reader can be backed by a much larger Parquet buffer.
-// Reserve fixed costs for the entire batch before allocating any buffers.
-function capture(entry: Entry, batch: SqlColumnBatch, layout: Layout, budget: number): boolean {
+// Reserve the minimum cost for the entire batch before allocating any buffers.
+function capture(
+  entry: Entry,
+  batch: SqlColumnBatch,
+  columns: readonly ScalarColumn[],
+  budget: number,
+): boolean {
   const { rowCount, vectors } = batch;
   // Small batches cost less to keep as plain arrays.
   const packed = rowCount >= 32;
   entry.bytes += 128;
   for (let i = 0; i < vectors.length; i++) {
-    const Storage = packed && layout[i];
-    if (!Storage) entry.bytes += 128 + 32 * rowCount;
-    else if (Storage === 'string') entry.bytes += 512 + stringCodes(rowCount).BYTES_PER_ELEMENT * rowCount;
-    else if (Storage === 'boolean') entry.bytes += 512 + rowCount;
-    else entry.bytes += 512 + Storage.BYTES_PER_ELEMENT * rowCount + Math.ceil(rowCount / 8);
+    const type = packed && columns[i]?.type;
+    if (!type) entry.bytes += 128 + 32 * rowCount;
+    else if (type === 'string') entry.bytes += 512 + stringCodes(rowCount).BYTES_PER_ELEMENT * rowCount;
+    else entry.bytes += 512 + (type === 'double' ? 8 : 1) * rowCount;
   }
   if (entry.bytes > budget) return false;
   const copied: ColumnVector[] = [];
   for (const [index, vector] of vectors.entries()) {
-    const Storage = packed && layout[index];
-    if (Storage) {
+    const type = packed && columns[index]?.type;
+    if (type) {
       const copy =
-        Storage === 'string'
+        type === 'string'
           ? copyStrings(vector, rowCount, entry, budget)
-          : Storage === 'boolean'
+          : type === 'boolean'
             ? copyBooleans(vector, rowCount)
-            : copyNumeric(vector, rowCount, Storage);
+            : copyNumeric(vector, rowCount, type, entry, budget);
       if (!copy) return false;
       copied.push(copy);
       continue;
@@ -295,10 +341,6 @@ export class ScanCache {
 
     const positions = new Map(fields.map((field, i) => [field, i]));
     const entry: Entry = { group, projection, positions, bytes, batches: [] };
-    const layout: Layout = request.columns.map(({ type }) => {
-      if (type === 'string' || type === 'boolean') return type;
-      return type === 'integer' || type === 'bigint' || type === 'double' ? numeric[type] : undefined;
-    });
     const fill = order !== undefined && !pending ? this.#startFill(key, order) : undefined;
     const release = () => {
       this.#discard(entry);
@@ -314,7 +356,7 @@ export class ScanCache {
           cacheable &&
           (epoch !== this.#epoch ||
             this.#groups.get(group)?.has(projection) ||
-            !this.#stage(entry, batch, layout))
+            !this.#stage(entry, batch, scan.columns))
         ) {
           cacheable = false;
           this.#discard(entry);
@@ -352,10 +394,10 @@ export class ScanCache {
 
   // A paused stream can hold copied batches for its entire lifetime. Account
   // for them alongside completed entries, including concurrent duplicate scans.
-  #stage(entry: Entry, batch?: SqlColumnBatch, layout: Layout = []) {
+  #stage(entry: Entry, batch?: SqlColumnBatch, columns: readonly ScalarColumn[] = []) {
     const others = this.#pendingBytes - (this.#staged.get(entry) ?? 0);
     const available = Math.min(this.#budget - others, this.#entryLimit);
-    if (entry.bytes > available || (batch && !capture(entry, batch, layout, available))) return false;
+    if (entry.bytes > available || (batch && !capture(entry, batch, columns, available))) return false;
     this.#staged.set(entry, entry.bytes);
     this.#pendingBytes = others + entry.bytes;
     while (this.#bytes + this.#pendingBytes > this.#budget) {

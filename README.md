@@ -160,9 +160,12 @@ format adapters. By default SQL expressions run on every query.
 independently. `db.stats()` reports queue depth, cache hits, misses and evictions.
 A reader that reuses a completed scan counts as a hit.
 
-For batches of at least 32 rows, the cache uses typed arrays. Integers cost
-4 bytes per row and bigints or doubles cost 8, plus a null bitmap. Booleans
-use one byte per row, including a code for null. Each string column stores
+For batches of at least 32 rows, the cache uses typed arrays. Each integer
+column uses the smallest signed width that fits the batch, 1, 2 or 4 bytes
+per row. Bigints can also use 8 bytes and always replay as JavaScript
+`bigint` values. Doubles use 8 bytes per row. Numeric columns add a bitmap
+only when the batch contains nulls in that column. Booleans use one byte
+per row, including a code for null. Each string column stores
 distinct labels once per batch and uses 1, 2 or 4 bytes per row for their
 codes. The estimate includes batch and vector overhead. If a value cannot
 be stored exactly or a dictionary exceeds the budget, the scan continues
@@ -404,10 +407,14 @@ Run `node benchmarks/scans.mjs --labels` to group the same orders by a
 string region and a boolean flag. Both workloads produce 64 groups at the
 default row count.
 
-Run `node benchmarks/scans.mjs --subsets` to alternate between total sales,
+Run `node benchmarks/scans.mjs 131072` to exercise compact integer storage.
+The 64 store IDs fit in one byte each and the amounts fit in two. Check
+for one miss and 15 hits within the default 512 KiB entry limit.
+
+Run `node benchmarks/scans.mjs 131072 --subsets` to alternate between total sales,
 order counts by store, and the original grouped query. This workload uses a
-512 KiB total cache. At 32,768 rows, one complete scan fits and can serve
-all 15 repeats. Add `--labels` to group by region and flag instead.
+512 KiB total cache. One complete scan fits and can serve all 15 repeats.
+Use `node benchmarks/scans.mjs 65536 --subsets --labels` for region and flag.
 
 ### Benchmark a live dashboard
 

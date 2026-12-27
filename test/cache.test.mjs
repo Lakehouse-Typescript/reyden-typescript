@@ -322,6 +322,120 @@ test('a 32K-row integer and bigint projection fits the default entry limit', asy
   }
 });
 
+test('a 128K-row dashboard shares one compact scan within the default entry limit', async () => {
+  const cache = new ScanCache(512 * 1024);
+  const projection = [...columns, { name: 'cents', type: 'bigint' }];
+  let scans = 0;
+  const source = {
+    columns: projection,
+    async *scan() {
+      scans++;
+      for (let start = 0; start < 131072; start += 4096) {
+        yield {
+          rowCount: 4096,
+          vectors: [{ get: (i) => i % 64 }, { get: (i) => BigInt(((start + i) % 7919) - 100) }],
+        };
+      }
+    },
+  };
+  const read = (columns) => Array.fromAsync(cache.wrap(source, {}).scan({ columns }));
+  await Promise.all(Array.from({ length: 8 }, () => read(projection)));
+  const batches = await read([projection[1]]);
+  assert.equal(scans, 1);
+  assert.equal(cache.stats().hits, 8);
+  assert.equal(cache.stats().pendingBytes, 0);
+  assert.ok(cache.stats().peakBytes <= 512 * 1024);
+  assert.equal(batches.length, 32);
+  for (const [index, batch] of batches.entries()) {
+    assert.equal(batch.vectors[0].get(4095), BigInt(((index * 4096 + 4095) % 7919) - 100));
+  }
+});
+
+test('late integer widening preserves earlier values, nulls and signed boundaries', async () => {
+  for (const type of ['integer', 'bigint']) {
+    const cache = new ScanCache(16384);
+    const columns = [{ name: 'v', type }];
+    const bounds = [-128, 127, -129, 128, -32768, 32767, -32769, 32768, -(2 ** 31), 2 ** 31 - 1];
+    const values =
+      type === 'integer'
+        ? bounds
+        : [
+            ...bounds.map(BigInt),
+            -(2n ** 31n) - 1n,
+            2n ** 31n,
+            9007199254740993n,
+            -(2n ** 63n),
+            2n ** 63n - 1n,
+          ];
+    const expected = Array.from({ length: 137 }, (_, i) => (i % 9 === 0 ? (values[i / 9] ?? null) : null));
+    const buffer = expected.slice();
+    const source = {
+      columns,
+      async *scan() {
+        yield { rowCount: buffer.length, vectors: [columnVector(buffer)] };
+        buffer.fill(null);
+      },
+    };
+    const read = () => Array.fromAsync(cache.wrap(source, {}).scan({ columns }));
+    await read();
+    const [batch] = await read();
+    assert.equal(cache.stats().hits, 1);
+    assert.deepEqual(
+      expected.map((_, i) => batch.vectors[0].get(i)),
+      expected,
+    );
+  }
+});
+
+test('cache charges the stored integer width and only allocates a bitmap for nulls', async () => {
+  const rows = 129;
+  const columns = [{ name: 'v', type: 'bigint' }];
+  async function bytes(last, budget = 4096) {
+    const cache = new ScanCache(budget);
+    const source = {
+      columns,
+      async *scan() {
+        yield { rowCount: rows, vectors: [{ get: (i) => (i === rows - 1 ? last : -128n) }] };
+      },
+    };
+    const read = () => Array.fromAsync(cache.wrap(source, {}).scan({ columns }));
+    await read();
+    const [batch] = await read();
+    assert.equal(batch.vectors[0].get(0), -128n);
+    assert.equal(batch.vectors[0].get(rows - 1), last);
+    assert.equal(cache.stats().hits, cache.stats().entries);
+    return cache.stats().bytes;
+  }
+  const base = await bytes(127n);
+  assert.ok(base > 0);
+  assert.equal(await bytes(128n), base + rows);
+  assert.equal(await bytes(-32769n), base + 3 * rows);
+  assert.equal(await bytes(2n ** 31n), base + 7 * rows);
+  const nullable = base + Math.ceil(rows / 8);
+  assert.equal(await bytes(null, nullable), nullable);
+  assert.equal(await bytes(null, nullable - 1), 0);
+});
+
+test('late widening beyond the entry limit drops all staged batches', async () => {
+  const cache = new ScanCache(8192, 4096);
+  const columns = [{ name: 'cents', type: 'bigint' }];
+  const source = {
+    columns,
+    async *scan() {
+      yield { rowCount: 512, vectors: [{ get: () => 1n }] };
+      yield { rowCount: 512, vectors: [{ get: (i) => (i === 511 ? 2n ** 50n : 1n) }] };
+    },
+  };
+  const scan = cache.wrap(source, {}).scan({ columns });
+  await scan.next();
+  await scan.next();
+  assert.ok(cache.stats().pendingBytes > 0);
+  assert.equal((await scan.next()).done, true);
+  assert.equal(cache.stats().pendingBytes, 0);
+  assert.equal(cache.stats().entries, 0);
+  assert.ok(cache.stats().peakBytes <= 4096);
+});
+
 test('cached numeric vectors preserve nulls, signed bounds and floating point values', async () => {
   const cache = new ScanCache(8192);
   const projection = [...columns, { name: 'cost', type: 'bigint' }, { name: 'x', type: 'double' }];
@@ -353,8 +467,11 @@ test('cached numeric vectors preserve nulls, signed bounds and floating point va
 test('values that would change in packed storage never produce a lossy cache hit', async () => {
   for (const [type, value] of [
     ['integer', 2 ** 31],
+    ['integer', 1.5],
     ['integer', -0],
     ['bigint', 2n ** 63n],
+    ['bigint', -(2n ** 63n) - 1n],
+    ['bigint', 12],
     ['boolean', 1],
     ['string', 42],
   ]) {
