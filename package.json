@@ -2,6 +2,14 @@
   "name": "reyden-typescript",
   "version": "0.1.0",
   "description": "Serve concurrent read-only SQL queries on Apache Iceberg and Delta Lake tables in Node.js.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Lakehouse-Typescript/reyden-typescript.git"
+  },
+  "homepage": "https://github.com/Lakehouse-Typescript/reyden-typescript",
+  "bugs": {
+    "url": "https://github.com/Lakehouse-Typescript/reyden-typescript/issues"
+  },
   "keywords": ["reyden", "lakehouse", "apache-iceberg", "delta-lake", "sql", "analytics", "typescript"],
   "license": "Apache-2.0",
   "type": "module",
