@@ -21,8 +21,11 @@ npm run demo
 
 The [demo](examples/demo.mjs) creates temporary Iceberg stores and Delta
 orders, ranks cities by revenue, and sends 32 concurrent reads. It reports
-latency and cache use for your machine. After a new order, Oslo moves from
-1,800 to 3,300 cents and takes the lead. The demo cleans up its tables on exit.
+latency and cache use for your machine. The first read puts Berlin ahead
+with 2,500 cents. Look at `cache.hits` after the burst to see how often
+queries reused a scan. The next Delta commit brings Oslo from 1,800 to
+3,300 cents and into the lead. The final result includes the Delta version
+and Iceberg snapshot ID used for that read. The demo removes its tables on exit.
 
 ## Query your tables
 
