@@ -6,8 +6,13 @@ import {
   type SqlValue,
   type TableProviderWithCapabilities,
 } from 'iceberg-sql';
-import { integer } from './scheduler.js';
+import { integer, waitFor } from './scheduler.js';
 
+export interface ScanReader {
+  order?: number;
+}
+
+type Fill = { order: number; done: Promise<void>; finish: () => void };
 type Entry = { bytes: number; batches: SqlColumnBatch[] };
 const scalar = new Set(['integer', 'bigint', 'double', 'boolean', 'string']);
 
@@ -58,7 +63,10 @@ export class ScanCache {
   #hits = 0;
   #misses = 0;
   #evictions = 0;
+  readonly #generations = new WeakMap<TableProviderWithCapabilities, number>();
+  readonly #pending = new Map<string, Fill>();
   #generation = 0;
+  #order = 0;
   #epoch = 0;
 
   constructor(bytes: number) {
@@ -69,6 +77,8 @@ export class ScanCache {
     this.#entries.clear();
     this.#bytes = 0;
     this.#epoch++;
+    for (const fill of this.#pending.values()) fill.finish();
+    this.#pending.clear();
   }
 
   stats() {
@@ -81,17 +91,34 @@ export class ScanCache {
     };
   }
 
-  wrap(source: TableProviderWithCapabilities): TableProviderWithCapabilities {
+  wrap(source: TableProviderWithCapabilities, reader?: ScanReader): TableProviderWithCapabilities {
     if (!this.#budget) return source;
-    const generation = ++this.#generation;
-    return { ...source, scan: (request) => this.#scan(source, generation, request) };
+    const generation = this.#generations.get(source) ?? ++this.#generation;
+    this.#generations.set(source, generation);
+    return { ...source, scan: (request) => this.#scan(source, generation, request, reader) };
   }
 
-  async *#scan(source: TableProviderWithCapabilities, generation: number, request: ScanRequest) {
+  async *#scan(
+    source: TableProviderWithCapabilities,
+    generation: number,
+    request: ScanRequest,
+    reader?: ScanReader,
+  ) {
     const key = scanKey(generation, request);
     if (!key) {
       yield* source.scan(request);
       return;
+    }
+    request.signal?.throwIfAborted();
+    const epoch = this.#epoch;
+    const pending = this.#pending.get(key);
+    // A join may hold one scan open while starting another. Waiting only on
+    // earlier readers prevents cycles. Pausable streams never own a fill.
+    const order = reader && (reader.order ??= ++this.#order);
+    if (pending && order !== undefined && pending.order < order) {
+      if (request.signal) await waitFor(pending.done, request.signal);
+      else await pending.done;
+      request.signal?.throwIfAborted();
     }
     const found = this.#entries.get(key);
     if (found) {
@@ -106,15 +133,43 @@ export class ScanCache {
     }
 
     this.#misses++;
-    const epoch = this.#epoch;
     const budget = Math.min(this.#budget, 512 * 1024);
-    let entry: Entry | undefined = { bytes: 256 + key.length * 2, batches: [] };
-    for await (const batch of source.scan(request)) {
-      yield batch;
-      if (entry && !capture(entry, batch, budget)) entry = undefined;
+    const entry: Entry = { bytes: 256 + key.length * 2, batches: [] };
+    if (entry.bytes > budget || epoch !== this.#epoch) {
+      yield* source.scan(request);
+      return;
     }
-    // LIMIT, cancellation, and failed reads must never publish a partial scan.
-    if (!entry || entry.bytes > budget || epoch !== this.#epoch || this.#entries.has(key)) return;
+
+    let fill: Fill | undefined;
+    if (order !== undefined && !pending) {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      fill = { order, done: promise, finish: () => resolve() };
+      this.#pending.set(key, fill);
+      request.signal?.addEventListener('abort', fill.finish, { once: true });
+    }
+    try {
+      let cacheable = true;
+      for await (const batch of source.scan(request)) {
+        yield batch;
+        if (cacheable && (epoch !== this.#epoch || !capture(entry, batch, budget))) {
+          cacheable = false;
+          entry.batches.length = 0;
+          fill?.finish();
+        }
+      }
+      // Only a completed scan can be replayed, including an empty one.
+      request.signal?.throwIfAborted();
+      if (cacheable && epoch === this.#epoch && !this.#entries.has(key)) this.#publish(key, entry);
+    } finally {
+      if (fill) {
+        request.signal?.removeEventListener('abort', fill.finish);
+        if (this.#pending.get(key) === fill) this.#pending.delete(key);
+        fill.finish();
+      }
+    }
+  }
+
+  #publish(key: string, entry: Entry) {
     while (this.#bytes + entry.bytes > this.#budget) {
       const oldest = this.#entries.entries().next().value!;
       this.#entries.delete(oldest[0]);

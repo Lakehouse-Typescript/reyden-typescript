@@ -2,8 +2,19 @@ export function object(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-const supportedType =
-  /^(STRING|BOOLEAN|INT|INTEGER|BIGINT|DOUBLE|DATE|TIMESTAMP|DECIMAL\(\d{1,2},\d{1,2}\))$/i;
+function parameterType(type: unknown): string {
+  if (typeof type === 'string') {
+    if (/^(STRING|BOOLEAN|INT|INTEGER|BIGINT|DOUBLE|DATE|TIMESTAMP)$/i.test(type)) return type.toUpperCase();
+    const decimal = /^DECIMAL\(\s*(\d{1,2})\s*,\s*(\d{1,2})\s*\)$/i.exec(type);
+    if (decimal) {
+      const precision = Number(decimal[1]);
+      const scale = Number(decimal[2]);
+      if (precision >= 1 && precision <= 38 && scale <= precision) return `DECIMAL(${precision},${scale})`;
+      throw new TypeError('Use DECIMAL(p,s) with 1 <= p <= 38 and 0 <= s <= p');
+    }
+  }
+  throw new TypeError('Expected a supported parameter type');
+}
 
 // Only markers become SQL. Every supplied value stays in the parameter array.
 export function bind(statement: string, input: unknown) {
@@ -20,15 +31,11 @@ export function bind(statement: string, input: unknown) {
       throw new TypeError('Each parameter needs a unique identifier');
     }
     const { type = 'STRING', value = null } = item;
-    if (
-      typeof type !== 'string' ||
-      !supportedType.test(type) ||
-      (value !== null && typeof value !== 'string')
-    ) {
-      throw new TypeError('Expected a supported parameter type and a string or null value');
+    if (value !== null && typeof value !== 'string') {
+      throw new TypeError('Expected a string or null parameter value');
     }
     parameters.push(value);
-    markers.set(item.name, `CAST($${parameters.length} AS ${type})`);
+    markers.set(item.name, `CAST($${parameters.length} AS ${parameterType(type)})`);
   }
   if (!markers.size) return { sql: statement, parameters };
 

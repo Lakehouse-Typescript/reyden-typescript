@@ -13,7 +13,7 @@ export function integer(name: string, value: number, min = 0, max = Number.MAX_S
   return value;
 }
 
-// An aborted reader can leave a metadata request that other readers still need.
+// Each reader can stop waiting while others finish the shared operation.
 export function waitFor<T>(pending: Promise<T>, signal: AbortSignal): Promise<T> {
   signal.throwIfAborted();
   return new Promise((resolve, reject) => {

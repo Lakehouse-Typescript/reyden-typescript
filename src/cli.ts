@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { parseArgs } from 'node:util';
 import { once } from 'node:events';
-import { Reyden } from './index.js';
+import { Reyden, type WarehouseOptions } from './index.js';
 import { createReydenServer } from './http.js';
 import { json } from './response.js';
 import { integer } from './scheduler.js';
@@ -14,13 +14,21 @@ reyden serve --iceberg stores=/lake/stores --delta orders=/lake/orders --port 80
 Repeat --iceberg NAME=PATH and --delta NAME=PATH for each table.
 Add --version NAME=ID to pin an Iceberg snapshot or Delta version.
 Use --params '[42]' for positional SQL parameters ($1, $2, ...).
+Use --timeout-ms for each statement and --cache-bytes for scan caching.
 Set --metadata-ttl-ms for repeated reads (default 0).
+With serve, tune --concurrency and --max-queued.
+With explain, add --analyze to execute and profile the query.
 The server listens on 127.0.0.1 and uses warehouse ID local.`;
 
 function split(input: string) {
   const pos = input.indexOf('=');
   if (pos < 1 || pos === input.length - 1) throw new TypeError(`Expected NAME=VALUE, received ${input}`);
-  return [input.slice(0, pos), input.slice(pos + 1)] as const;
+  return [input.slice(0, pos).toLowerCase(), input.slice(pos + 1)] as const;
+}
+
+function numeric(name: string, value: string) {
+  if (!/^\d+$/.test(value)) throw new TypeError(`Use a nonnegative integer for --${name}`);
+  return Number(value);
 }
 
 async function main() {
@@ -34,6 +42,11 @@ async function main() {
       sql: { type: 'string', short: 'e' },
       params: { type: 'string' },
       port: { type: 'string' },
+      analyze: { type: 'boolean' },
+      concurrency: { type: 'string' },
+      'max-queued': { type: 'string' },
+      'timeout-ms': { type: 'string' },
+      'cache-bytes': { type: 'string' },
       'metadata-ttl-ms': { type: 'string' },
       'interval-ms': { type: 'string' },
     },
@@ -42,8 +55,25 @@ async function main() {
   const [command = 'query'] = positionals;
   if (positionals.length > 1 || !['query', 'explain', 'serve', 'watch'].includes(command))
     throw new TypeError(help);
-  if (values['interval-ms'] && command !== 'watch') throw new TypeError('Use --interval-ms with watch');
-  const db = new Reyden({ metadataTtlMs: Number(values['metadata-ttl-ms'] ?? 0) });
+  if (values['interval-ms'] !== undefined && command !== 'watch')
+    throw new TypeError('Use --interval-ms with watch');
+  if (values.analyze && command !== 'explain') throw new TypeError('Use --analyze with explain');
+  for (const key of ['port', 'concurrency', 'max-queued'] as const) {
+    if (values[key] !== undefined && command !== 'serve') throw new TypeError(`Use --${key} with serve`);
+  }
+  const settings = {
+    'metadata-ttl-ms': 'metadataTtlMs',
+    'timeout-ms': 'timeoutMs',
+    'cache-bytes': 'cacheBytes',
+    concurrency: 'concurrency',
+    'max-queued': 'maxQueued',
+  } as const satisfies Record<string, keyof WarehouseOptions>;
+  const config: Partial<Record<(typeof settings)[keyof typeof settings], number>> = {};
+  for (const key of Object.keys(settings) as (keyof typeof settings)[]) {
+    const value = values[key];
+    if (value !== undefined) config[settings[key]] = numeric(key, value);
+  }
+  const db = new Reyden(config);
   const versions = new Map<string, bigint>();
   for (const spec of values.version ?? []) {
     const [name, id] = split(spec);
@@ -61,9 +91,10 @@ async function main() {
   }
   if (versions.size) throw new TypeError('Each --version requires a matching table');
   if (command === 'serve') {
-    if (values.sql || values.params) throw new TypeError('Supply SQL and parameters in the HTTP request');
+    if (values.sql !== undefined || values.params !== undefined)
+      throw new TypeError('Supply SQL and parameters in the HTTP request');
     const server = createReydenServer(db);
-    server.listen(integer('port', Number(values.port ?? 8080), 0, 65535), '127.0.0.1');
+    server.listen(integer('port', numeric('port', values.port ?? '8080'), 0, 65535), '127.0.0.1');
     await once(server, 'listening');
     const address = server.address();
     if (address && typeof address === 'object') {
@@ -71,7 +102,6 @@ async function main() {
     }
     return;
   }
-  if (values.port) throw new TypeError('Use --port with serve');
   if (!values.sql) throw new TypeError('Supply a query with --sql');
   const parameters: unknown = JSON.parse(values.params ?? '[]');
   if (
@@ -79,7 +109,7 @@ async function main() {
     parameters.some(
       (v) =>
         (v !== null && !['boolean', 'string', 'number'].includes(typeof v)) ||
-        (typeof v === 'number' && Number.isInteger(v) && !Number.isSafeInteger(v)),
+        (typeof v === 'number' && (!Number.isFinite(v) || (Number.isInteger(v) && !Number.isSafeInteger(v)))),
     )
   ) {
     throw new TypeError('Use an array of JSON scalars and pass large integers as strings with CAST');
@@ -87,13 +117,14 @@ async function main() {
   if (command === 'watch') {
     for await (const result of db.watch(values.sql, {
       parameters,
-      intervalMs: Number(values['interval-ms'] ?? 1000),
+      intervalMs: numeric('interval-ms', values['interval-ms'] ?? '1000'),
     })) {
       if (!process.stdout.write(json(result) + '\n')) await once(process.stdout, 'drain');
     }
     return;
   }
-  console.log(json(await db[command === 'explain' ? 'explain' : 'query'](values.sql, { parameters })));
+  const method = values.analyze ? 'explainAnalyze' : command === 'explain' ? 'explain' : 'query';
+  console.log(json(await db[method](values.sql, { parameters })));
 }
 
 main().catch((error) => {

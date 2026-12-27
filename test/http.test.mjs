@@ -1,7 +1,7 @@
 import { once } from 'node:events';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { createReydenServer } from 'reyden-typescript/http';
@@ -119,7 +119,7 @@ test('CLI accepts both formats and a pinned version', async (t) => {
     '--delta',
     'events=' + events,
     '--version',
-    'events=1',
+    'EVENTS=1',
     '--sql',
     dashboard,
   );
@@ -128,4 +128,144 @@ test('CLI accepts both formats and a pinned version', async (t) => {
     ['Oslo', '11'],
   ]);
   await assert.rejects(run('query', '--sql', 'select 1', '--version', 'missing=2'), /matching table/);
+});
+
+test('decimal parameters preserve their precision, scale and trailing zeros', async (t) => {
+  const request = await listen(t, new Reyden());
+  const body = {
+    statement: 'select :amount as amount',
+    parameters: [{ name: 'amount', type: 'decimal(22, 3)', value: '9007199254740993.120' }],
+  };
+  const first = await request(body);
+  assert.deepEqual(first.manifest.schema.columns, [
+    {
+      name: 'amount',
+      position: 0,
+      type_name: 'DECIMAL',
+      type_text: 'DECIMAL(22,3)',
+      type_precision: 22,
+      type_scale: 3,
+    },
+  ]);
+  assert.deepEqual(first.result.data_array, [['9007199254740993.120']]);
+  assert.deepEqual(await request(undefined, path + '/' + first.statement_id), first);
+  for (const type of ['DECIMAL(0,0)', 'DECIMAL(39,0)', 'DECIMAL(3,4)', 'DECIMAL(2,-1)']) {
+    await request({ ...body, parameters: [{ name: 'amount', type }] }, path, 400);
+  }
+  await request({ ...body, parameters: null }, path, 400);
+});
+
+test('chunk replay preserves escaping, Unicode, nulls and empty results', async (t) => {
+  const request = await listen(t, new Reyden(), { chunkRows: 1 });
+  const text = 'München 🛶 "quoted"\n\\path';
+  const first = await request({
+    statement: 'select :label as label union all select null',
+    parameters: [{ name: 'label', value: text }],
+  });
+  const base = path + '/' + first.statement_id;
+  assert.deepEqual(first.result.data_array, [[text]]);
+  assert.deepEqual(await request(undefined, base + '/result/chunks/0'), first.result);
+  const second = await request(undefined, first.result.next_chunk_internal_link);
+  assert.deepEqual(second.data_array, [[null]]);
+  assert.equal(second.next_chunk_index, undefined);
+  const empty = await request({ statement: 'select 1 where false' });
+  assert.equal(empty.manifest.total_row_count, 0);
+  assert.equal(empty.manifest.truncated, false);
+  assert.deepEqual(empty.result.data_array, []);
+});
+
+test('HTTP failures distinguish deadlines, result limits and invalid snapshots', async (t) => {
+  const { people, engine } = await fixture(t);
+  const db = engine({ concurrency: 1, limits: { maxResultRows: 1 } }).registerIceberg('missing', people, {
+    snapshotId: 0n,
+  });
+  const request = await listen(t, db);
+  const missing = await request({ statement: 'select * from missing' });
+  assert.equal(missing.status.error.error_code, 'BAD_REQUEST');
+  const limited = await request({ statement: 'select * from people' });
+  assert.equal(limited.status.error.error_code, 'RESOURCE_EXHAUSTED');
+  const single = new Reyden({ concurrency: 1, timeoutMs: 20 });
+  const blocked = await listen(t, single);
+  const cursor = single.stream('select 1', { timeoutMs: 5000 });
+  await cursor.next();
+  t.after(() => cursor.return());
+  const timed = await blocked({ statement: 'select 2' });
+  assert.equal(timed.status.error.error_code, 'DEADLINE_EXCEEDED');
+  assert.equal(single.stats().queued, 0);
+});
+
+test('CLI profiles queries and validates numeric options and JSON numbers', async () => {
+  const run = (...args) => promisify(execFile)(process.execPath, ['dist/cli.js', ...args]);
+  const sql = ['--sql', 'select $1', '--params', '[42]'];
+  const plan = await run('explain', '--analyze', '--timeout-ms', '1000', '--cache-bytes', '0', ...sql);
+  assert.equal(JSON.parse(plan.stdout).outputRows, '1');
+  await assert.rejects(run('query', '--analyze', ...sql), /with explain/);
+  await assert.rejects(run('query', '--timeout-ms', '0', ...sql), /timeoutMs/);
+  await assert.rejects(run('query', '--cache-bytes=', ...sql), /integer/);
+  await assert.rejects(run('query', '--sql', 'select $1', '--params', '[1e400]'), /JSON scalars/);
+});
+
+test(
+  'CLI serves a real table with configurable admission and cache settings',
+  { timeout: 10000 },
+  async (t) => {
+    const { events } = await fixture(t);
+    const child = spawn(process.execPath, [
+      'dist/cli.js',
+      'serve',
+      '--port',
+      '0',
+      '--delta',
+      'events=' + events,
+      '--concurrency',
+      '1',
+      '--max-queued',
+      '0',
+      '--cache-bytes',
+      '0',
+      '--timeout-ms',
+      '5000',
+    ]);
+    t.after(async () => {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill();
+        await once(child, 'exit');
+      }
+    });
+    const [address] = await once(child.stdout, 'data');
+    const url = address.toString().trim();
+    assert.match(url, /^http:\/\/127\.0\.0\.1:\d+\//);
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ statement: 'select cost from events order by cost' }),
+    });
+    assert.deepEqual((await response.json()).result.data_array, [['11'], ['19']]);
+    const metrics = await (await fetch(new URL('/metrics', url))).json();
+    assert.equal(metrics.cache.entries, 0);
+    assert.equal(metrics.running, 0);
+  },
+);
+
+test('a CLI watch on a pinned table prints one result and exits', { timeout: 10000 }, async (t) => {
+  const { events } = await fixture(t);
+  const { stdout } = await promisify(execFile)(
+    process.execPath,
+    [
+      'dist/cli.js',
+      'watch',
+      '--delta',
+      'events=' + events,
+      '--version',
+      'events=1',
+      '--interval-ms',
+      '5',
+      '--sql',
+      'select sum(cost) from events',
+    ],
+    { timeout: 5000 },
+  );
+  const result = JSON.parse(stdout);
+  assert.deepEqual(result.rows, [['30']]);
+  assert.equal(result.snapshots.events.version, '1');
 });

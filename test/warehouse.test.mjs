@@ -186,3 +186,68 @@ test(
     assert.equal((await pinned.next()).done, true);
   },
 );
+
+test(
+  'closing a watch interrupts a pending poll even when no commits arrive',
+  { timeout: 3000 },
+  async (t) => {
+    const { engine } = await fixture(t);
+    const db = engine();
+    const updates = db.watch('select cost from events', { intervalMs: 60_000 });
+    await updates.next();
+    const waiting = updates.next();
+    const close = updates.return();
+    assert.equal((await waiting).done, true);
+    assert.equal((await close).done, true);
+    assert.equal(db.stats().running, 0);
+  },
+);
+
+test('closing a queued cursor withdraws it immediately', { timeout: 3000 }, async (t) => {
+  const db = new Reyden({ concurrency: 1 });
+  const active = db.stream('select 1');
+  await active.next();
+  t.after(() => active.return());
+  for (const cursor of [db.watch('select 2'), db.stream('select 3')]) {
+    const waiting = cursor.next();
+    assert.equal(db.stats().queued, 1);
+    await cursor.return();
+    assert.equal((await waiting).done, true);
+    assert.equal(db.stats().queued, 0);
+    assert.equal(db.stats().running, 1);
+  }
+});
+
+test('a paused stream never blocks another cold scan', { timeout: 3000 }, async (t) => {
+  const { engine } = await fixture(t);
+  const db = engine({ concurrency: 2 });
+  const sql = 'select cost from events';
+  const active = db.stream(sql);
+  await active.next();
+  t.after(() => active.return());
+  assert.deepEqual((await db.query(sql)).rows.flat().sort(), [11n, 19n]);
+  assert.equal(db.stats().cache.entries, 1);
+});
+
+test('an explicit iterator error interrupts a queued read and preserves the error', async (t) => {
+  const db = new Reyden({ concurrency: 1 });
+  const active = db.stream('select 1');
+  await active.next();
+  t.after(() => active.return());
+  const watch = db.watch('select 2');
+  const pending = watch.next();
+  const failure = new Error('consumer stopped');
+  await assert.rejects(watch.throw(failure), (error) => error === failure);
+  assert.equal((await pending).done, true);
+  assert.equal(db.stats().queued, 0);
+});
+
+test('a pinned Delta handle can select an earlier version and a fixed watch ends', async (t) => {
+  const { delta } = await fixture(t);
+  const db = new Reyden().registerDelta('original', delta, { version: 0n });
+  const updates = await Array.fromAsync(db.watch('select count(*) from original'));
+  assert.equal(updates.length, 1);
+  assert.equal(updates[0].snapshots.original.version, 0n);
+  assert.deepEqual(updates[0].rows, [[0n]]);
+  assert.throws(() => db.registerDelta('negative', delta, { version: -1n }), RangeError);
+});

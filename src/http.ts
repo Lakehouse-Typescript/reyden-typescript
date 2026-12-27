@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server } from 'node:http';
 import { WarehouseBusyError, SqlLimitError, type Reyden } from './index.js';
 import { bind, object } from './parameters.js';
-import { encodeResult, json } from './response.js';
+import { encodeResult, InlineLimitError, json } from './response.js';
 import { integer } from './scheduler.js';
 
 export interface ServerOptions {
@@ -44,6 +44,7 @@ async function readRequest(request: IncomingMessage) {
     if (!allowed.has(key)) throw new TypeError(`Unsupported option ${key}`);
   }
   const {
+    parameters = [],
     format = 'JSON_ARRAY',
     disposition = 'INLINE',
     wait_timeout = '10s',
@@ -55,21 +56,17 @@ async function readRequest(request: IncomingMessage) {
     throw new TypeError('Use wait_timeout from 0s to 50s');
   if (typeof row_limit !== 'number') throw new TypeError('Expected a numeric row_limit');
   return {
-    ...bind(input.statement, input.parameters ?? []),
+    ...bind(input.statement, parameters),
     waitMs: parseInt(wait_timeout, 10) * 1000,
     limit: integer('row_limit', row_limit, 1),
   };
 }
 
 function response(job: Statement) {
-  return {
-    statement_id: job.id,
-    status: job.status,
-    ...(job.result && {
-      manifest: job.result.manifest,
-      result: JSON.parse(job.result.data[0]!),
-    }),
-  };
+  const status = json({ statement_id: job.id, status: job.status });
+  if (!job.result) return status;
+  // Both fragments are already JSON. Polling reuses the original bytes.
+  return `${status.slice(0, -1)},"manifest":${job.result.manifest},"result":${job.result.data[0]}}`;
 }
 
 /** Local, unauthenticated subset of Statement Execution v2. Bind to loopback. */
@@ -82,11 +79,13 @@ export function createReydenServer(warehouse: Reyden, options: ServerOptions = {
   const retentionMs = integer('retentionMs', options.retentionMs ?? 300_000, 1, 2_147_483_647);
   const jobs = new Map<string, Statement>();
   let closed = false;
+  let expiry: NodeJS.Timeout | undefined;
 
   function prune(reserve = 0) {
     let bytes = 0;
+    const now = performance.now();
     for (const [id, job] of jobs) {
-      if (job.expires <= performance.now()) jobs.delete(id);
+      if (job.expires <= now) jobs.delete(id);
       else bytes += job.result?.bytes ?? 0;
     }
     for (const [id, job] of jobs) {
@@ -94,6 +93,20 @@ export function createReydenServer(warehouse: Reyden, options: ServerOptions = {
       if (job.status.state !== 'RUNNING') {
         bytes -= job.result?.bytes ?? 0;
         jobs.delete(id);
+      }
+    }
+    // Completed statements are in expiry order. One timer also frees idle results.
+    if (!expiry && !closed) {
+      for (const job of jobs.values()) {
+        if (job.status.state === 'RUNNING') continue;
+        expiry = setTimeout(
+          () => {
+            expiry = undefined;
+            prune();
+          },
+          Math.ceil(job.expires - now),
+        ).unref();
+        break;
       }
     }
   }
@@ -107,7 +120,9 @@ export function createReydenServer(warehouse: Reyden, options: ServerOptions = {
       job.status = { state: 'SUCCEEDED' };
     } catch (error) {
       const error_code =
-        error instanceof WarehouseBusyError || error instanceof SqlLimitError || error instanceof RangeError
+        error instanceof WarehouseBusyError ||
+        error instanceof SqlLimitError ||
+        error instanceof InlineLimitError
           ? 'RESOURCE_EXHAUSTED'
           : error instanceof Error && error.name === 'TimeoutError'
             ? 'DEADLINE_EXCEEDED'
@@ -121,17 +136,17 @@ export function createReydenServer(warehouse: Reyden, options: ServerOptions = {
     } finally {
       job.expires = performance.now() + retentionMs;
       // Expire oldest completed statements first, including out-of-order completions.
-      jobs.delete(job.id);
-      if (!closed) jobs.set(job.id, job);
+      if (jobs.delete(job.id) && !closed) jobs.set(job.id, job);
       prune();
     }
   }
 
   const server = createServer(async (request, reply) => {
-    const send = (status: number, body: unknown) => {
+    const sendJson = (status: number, body: string) => {
       reply.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
-      reply.end(json(body));
+      reply.end(body);
     };
+    const send = (status: number, body: unknown) => sendJson(status, json(body));
     const missing = () =>
       send(404, { error_code: 'NOT_FOUND', message: 'Unknown warehouse, statement or chunk' });
     try {
@@ -160,14 +175,14 @@ export function createReydenServer(warehouse: Reyden, options: ServerOptions = {
           ]);
           clearTimeout(timer);
         }
-        return send(200, response(job));
+        return sendJson(200, response(job));
       }
       if (!target.startsWith(path + '/')) return missing();
       prune();
       const [id, ...tail] = target.slice(path.length + 1).split('/');
       const job = jobs.get(id!);
       if (!job) return missing();
-      if (!tail.length && request.method === 'GET') return send(200, response(job));
+      if (!tail.length && request.method === 'GET') return sendJson(200, response(job));
       if (tail.length === 1 && tail[0] === 'cancel' && request.method === 'POST') {
         if (job.status.state === 'RUNNING') job.controller.abort();
         return send(200, {});
@@ -180,7 +195,7 @@ export function createReydenServer(warehouse: Reyden, options: ServerOptions = {
         /^\d+$/.test(tail[2]!)
       ) {
         const chunk = job.result?.data[Number(tail[2])];
-        if (chunk) return send(200, JSON.parse(chunk));
+        if (chunk) return sendJson(200, chunk);
       }
       return missing();
     } catch (error) {
@@ -190,8 +205,13 @@ export function createReydenServer(warehouse: Reyden, options: ServerOptions = {
       });
     }
   });
+  server.on('listening', () => {
+    closed = false;
+  });
   server.on('close', () => {
     closed = true;
+    clearTimeout(expiry);
+    expiry = undefined;
     for (const job of jobs.values()) job.controller.abort();
     jobs.clear();
   });

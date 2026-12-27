@@ -10,7 +10,7 @@ import {
   type PlanStep,
   type AnalyzedPlanStep,
 } from 'iceberg-sql';
-import { ScanCache } from './cache.js';
+import { ScanCache, type ScanReader } from './cache.js';
 import { Scheduler, integer } from './scheduler.js';
 import {
   icebergTable,
@@ -30,10 +30,13 @@ export {
   SqlLimitError,
   date,
   decimal,
+  interval,
+  time,
   timestamp,
   binary,
   formatDate,
   formatDecimal,
+  formatInterval,
   formatTimestamp,
 } from 'iceberg-sql';
 export type { SqlValue, SqlRow, SqlLimits, IcebergColumn, PlanStep, AnalyzedPlanStep } from 'iceberg-sql';
@@ -63,6 +66,7 @@ export interface Result extends QueryResult {
   readonly queueMs: number;
 }
 
+type Timing = { started: number; queueMs: number };
 type View = Awaited<ReturnType<TableBinding['resolve']>>;
 
 // Let the SQL planner resolve identifiers and CTE shadowing. Its snapshot hook is
@@ -76,6 +80,34 @@ function deferred(name: string): TableProviderWithCapabilities {
     throw new NeedsSnapshot(name);
   };
   return { columns: [], snapshotForStatement: load, scan: load };
+}
+
+function closedByCaller(error: unknown, close: AbortSignal) {
+  return (
+    close.aborted && (error === close.reason || (error instanceof Error && error.cause === close.reason))
+  );
+}
+
+// Native generators queue return() behind an outstanding next(). Interrupt
+// the poll or queue wait first, so closing a quiet watch always completes.
+function cancellable<T>(
+  parent: AbortSignal | undefined,
+  open: (signal: AbortSignal, close: AbortSignal) => AsyncGenerator<T, void, unknown>,
+): AsyncGenerator<T, void, unknown> {
+  const close = new AbortController();
+  const signal = parent ? AbortSignal.any([parent, close.signal]) : close.signal;
+  const iterator = open(signal, close.signal);
+  const finish = iterator.return.bind(iterator);
+  const fail = iterator.throw.bind(iterator);
+  iterator.throw = (error) => {
+    close.abort();
+    return fail(error);
+  };
+  iterator.return = (value) => {
+    close.abort();
+    return finish(value);
+  };
+  return iterator;
 }
 
 export class Reyden {
@@ -96,11 +128,11 @@ export class Reyden {
   }
 
   registerIceberg(name: string, table: IcebergInput, options: IcebergOptions = {}): this {
-    return this.#add(name, icebergTable(table, options, this.#cache));
+    return this.#add(name, icebergTable(table, options));
   }
 
   registerDelta(name: string, table: DeltaInput, options: DeltaOptions = {}): this {
-    return this.#add(name, deltaTable(table, options, this.#cache));
+    return this.#add(name, deltaTable(table, options));
   }
 
   #add(name: string, table: TableBinding): this {
@@ -119,48 +151,63 @@ export class Reyden {
   }
 
   async query(sql: string, options: QueryOptions = {}): Promise<Result> {
-    return this.#collect(sql, options, new Map());
+    return this.#run(options, (signal, timing) => this.#collect(sql, options, signal, timing, new Map()));
   }
 
   /** Emit the first result, then refresh on changes to the referenced live tables. */
-  async *watch(sql: string, options: WatchOptions = {}): AsyncGenerator<Result> {
-    const interval = integer('intervalMs', options.intervalMs ?? 1000, 1, 2_147_483_647);
-    const read = { ...options, fresh: true };
-    const views = new Map<string, View>();
-    const initial = await this.#collect(sql, read, views);
-    const live = Object.keys(initial.snapshots).filter((name) => this.#tables.get(name)!.live);
-    yield initial;
-    if (!live.length) return;
+  watch(sql: string, options: WatchOptions = {}): AsyncGenerator<Result, void, unknown> {
+    return cancellable(options.signal, (signal, close) => this.#watch(sql, { ...options, signal }, close));
+  }
 
-    for (;;) {
-      await sleep(interval, undefined, { signal: options.signal });
-      const changed = await this.#run(read, async (signal) => {
-        const next = await Promise.all(live.map((name) => this.#tables.get(name)!.resolve(signal)));
-        let changed = false;
-        for (const [index, name] of live.entries()) {
-          if (views.get(name) !== next[index]) changed = true;
-          views.set(name, next[index]!);
-        }
-        return changed;
-      });
-      // Reuse the exact versions that triggered this update, even if a writer
-      // commits again before we get a query slot.
-      if (changed) yield await this.#collect(sql, read, views);
+  async *#watch(
+    sql: string,
+    options: WatchOptions,
+    close: AbortSignal,
+  ): AsyncGenerator<Result, void, unknown> {
+    try {
+      const interval = integer('intervalMs', options.intervalMs ?? 1000, 1, 2_147_483_647);
+      const read = { ...options, fresh: true };
+      const views = new Map<string, View>();
+      const initial = await this.#run(read, (signal, timing) =>
+        this.#collect(sql, read, signal, timing, views),
+      );
+      const live = Object.keys(initial.snapshots).filter((name) => this.#tables.get(name)!.live);
+      yield initial;
+      if (!live.length) return;
+
+      for (;;) {
+        await sleep(interval, undefined, { signal: options.signal });
+        const update = await this.#run(read, async (signal, timing) => {
+          const next = await Promise.all(live.map((name) => this.#tables.get(name)!.resolve(signal)));
+          let changed = false;
+          for (const [index, name] of live.entries()) {
+            if (views.get(name) !== next[index]) changed = true;
+            views.set(name, next[index]!);
+          }
+          // The refresh and its query share one admission and deadline.
+          if (changed) return this.#collect(sql, read, signal, timing, views);
+        });
+        if (update) yield update;
+      }
+    } catch (error) {
+      if (!closedByCaller(error, close)) throw error;
     }
   }
 
-  async #collect(sql: string, options: QueryOptions, views: Map<string, View>): Promise<Result> {
-    const started = performance.now();
-    return this.#run(options, async (signal) => {
-      const queueMs = performance.now() - started;
-      const { value, snapshots } = await this.#prepare(
-        options,
-        signal,
-        (session) => session.query(sql, { ...options, signal }),
-        views,
-      );
-      return { ...value, snapshots, queueMs, elapsedMs: performance.now() - started };
-    });
+  async #collect(
+    sql: string,
+    options: QueryOptions,
+    signal: AbortSignal,
+    { started, queueMs }: Timing,
+    views: Map<string, View>,
+  ): Promise<Result> {
+    const { value, snapshots } = await this.#prepare(
+      options,
+      signal,
+      (session) => session.query(sql, { ...options, signal }),
+      { views },
+    );
+    return { ...value, snapshots, queueMs, elapsedMs: performance.now() - started };
   }
 
   async explain(sql: string, options: QueryOptions = {}): Promise<PlanStep> {
@@ -181,17 +228,29 @@ export class Reyden {
     });
   }
 
-  async *stream(sql: string, options: QueryOptions = {}): AsyncGenerator<SqlRow> {
+  stream(sql: string, options: QueryOptions = {}): AsyncGenerator<SqlRow, void, unknown> {
+    return cancellable(options.signal, (signal, close) => this.#stream(sql, { ...options, signal }, close));
+  }
+
+  async *#stream(
+    sql: string,
+    options: QueryOptions,
+    close: AbortSignal,
+  ): AsyncGenerator<SqlRow, void, unknown> {
     const signal = this.#signal(options);
-    await this.#scheduler.enter(signal);
-    let released = false;
+    let admitted = false;
     const release = () => {
-      if (!released) this.#scheduler.leave();
-      released = true;
+      if (admitted) this.#scheduler.leave();
+      admitted = false;
     };
     try {
-      const { value } = await this.#prepare(options, signal, (session) =>
-        session.stream(sql, { ...options, signal }),
+      await this.#scheduler.enter(signal);
+      admitted = true;
+      const { value } = await this.#prepare(
+        options,
+        signal,
+        (session) => session.stream(sql, { ...options, signal }),
+        { streaming: true },
       );
       // A paused consumer may never request another row. Close its cursor on
       // cancellation so a stalled client cannot occupy a slot indefinitely.
@@ -201,14 +260,13 @@ export class Reyden {
       signal.throwIfAborted();
       signal.addEventListener('abort', abort, { once: true });
       try {
-        for await (const row of value.rows) {
-          yield row;
-          signal.throwIfAborted();
-        }
+        yield* value.rows;
         signal.throwIfAborted();
       } finally {
         signal.removeEventListener('abort', abort);
       }
+    } catch (error) {
+      if (!closedByCaller(error, close)) throw error;
     } finally {
       release();
     }
@@ -220,11 +278,13 @@ export class Reyden {
     return options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
   }
 
-  async #run<T>(options: QueryOptions, run: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  async #run<T>(options: QueryOptions, run: (signal: AbortSignal, timing: Timing) => Promise<T>): Promise<T> {
+    const started = performance.now();
     const signal = this.#signal(options);
     await this.#scheduler.enter(signal);
     try {
-      return await run(signal);
+      signal.throwIfAborted();
+      return await run(signal, { started, queueMs: performance.now() - started });
     } finally {
       this.#scheduler.leave();
     }
@@ -234,8 +294,13 @@ export class Reyden {
     options: QueryOptions,
     signal: AbortSignal,
     open: (session: SqlSession) => Promise<T>,
-    views = new Map<string, View>(),
+    {
+      views = new Map<string, View>(),
+      streaming = false,
+    }: { views?: Map<string, View>; streaming?: boolean } = {},
   ) {
+    const reader: ScanReader | undefined = streaming ? undefined : {};
+    const cache = this.#cache;
     const tables = new Map(this.#tables);
     for (const [name, binding] of tables) {
       const cached = binding.cached(options.fresh ? 0 : this.#ttl);
@@ -255,7 +320,7 @@ export class Reyden {
                 scan: view.source.scan,
                 snapshotForStatement() {
                   snapshots[name] = { ...view.snapshot };
-                  return view.source;
+                  return cache.wrap(view.source, reader);
                 },
               }
             : deferred(name),

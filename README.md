@@ -64,7 +64,11 @@ The first result arrives immediately. Each subsequent poll checks only the
 referenced live tables, then runs the query if their metadata changed. Several
 commits between polls lead to one update with the latest observed snapshots.
 Polling pauses while you consume a result. A query over fixed versions yields
-once. Pass an `AbortSignal` as `signal` to cancel a pending read or poll.
+once. Each poll and its query share one warehouse slot and one `timeoutMs`
+deadline. Pass an `AbortSignal` as `signal` to cancel a pending read or poll.
+
+When using an iterator directly, `await updates.return()` closes a watch or
+stream even while `next()` waits. Check `done` before reading `value`.
 
 ### Choose freshness
 
@@ -97,9 +101,15 @@ db.registerIceberg('stores_then', '/lake/stores', { snapshotId: 1234567890123456
 The cache stores complete projected scans of primitive boolean, integer,
 floating-point and string columns up to 512 KiB per entry. Keys include the
 table generation, projection, and pushed filters. New commits get a fresh
-generation. Larger scans, runtime filters, and complex types stream through the
-format adapters. SQL expressions run on every query. `db.clearCache()` releases
-cached scans and `db.stats()` reports queue depth, cache hits, misses and evictions.
+generation. Concurrent queries can share a matching scan as soon as it
+completes. Each reader keeps its own deadline. Streams use completed entries
+and read independently on a miss, so other readers can finish while a consumer
+pauses. Larger scans, runtime filters, and complex types stream through the
+format adapters. SQL expressions run on every query.
+
+`db.clearCache()` releases cached scans and lets pending readers continue
+independently. `db.stats()` reports queue depth, cache hits, misses and evictions.
+A reader that reuses a completed scan counts as a hit.
 
 ## CLI
 
@@ -119,7 +129,12 @@ reyden watch --delta orders=/lake/orders --interval-ms 500 \
 
 The CLI prints JSON, one result per line. Exact integers use decimal strings
 for JavaScript bigints. Use a string and an explicit SQL cast to pass large
-integers in `--params`.
+integers in `--params`. Table names in `--version` match case-insensitively.
+
+Add `--analyze` to `explain` to run the query and report timing and row counts.
+Use `--timeout-ms`, `--cache-bytes`, and `--metadata-ttl-ms` for the corresponding
+warehouse settings. The `serve` command also accepts `--concurrency` and
+`--max-queued`. Numeric flags take whole numbers in base 10.
 
 ## Serve a local application
 
@@ -160,7 +175,12 @@ the returned rows after execution and inspect `manifest.truncated`. Use SQL
 
 The local API accepts `INLINE` and `JSON_ARRAY`. Named values use strings or
 nulls and support STRING, BOOLEAN, INT, INTEGER, BIGINT, DOUBLE, DATE, TIMESTAMP,
-and DECIMAL(p,s). The request budget is 1 MiB and inline chunks total up to
+and DECIMAL(p,s). Decimal precision ranges from 1 to 38 and scale from 0 to
+the precision. Decimal columns include `type_precision` and `type_scale` in
+the result schema. Time values use `HH:mm:ss` with fractional seconds when
+present. Binary values use base64.
+
+The request budget is 1 MiB and inline chunks total up to
 16 MiB per statement. By default, the server keeps up to 128 statements for
 five minutes with a 64 MiB result budget. Configure `warehouseId`, `chunkRows`,
 `maxStatements`, and `retentionMs` in the server options.
