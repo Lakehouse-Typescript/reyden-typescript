@@ -372,6 +372,11 @@ and network buffers have separate accounting.
 Import `WarehouseBusyError` from
 `reyden-typescript/errors`. Catch `WarehouseBusyError` for a full queue and use `getSqlErrorCode` for query failures.
 
+Import `isSqlError` from `reyden-typescript` or `reyden-typescript/errors`.
+`isSqlError(error, 'TABLE_NOT_FOUND')` narrows `error.sqlCode` to
+`'TABLE_NOT_FOUND'`. Pass several values to match any of them, or just `error`
+to match the class.
+
 ## Development
 
 Run `npm test` for the build, TypeScript consumer checks, table integration

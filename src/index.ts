@@ -437,3 +437,4 @@ export class Reyden {
     }
   }
 }
+export { isSqlError } from './error-catalog.js';
