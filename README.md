@@ -148,6 +148,11 @@ format adapters. By default SQL expressions run on every query.
 independently. `db.stats()` reports queue depth, cache hits, misses and evictions.
 A reader that reuses a completed scan counts as a hit.
 
+Numeric batches of at least 32 rows use typed arrays. The cache budgets
+4 bytes per integer and 8 per bigint or double, plus a null bitmap and
+batch and vector overhead. If a value cannot be stored exactly, the scan
+continues without caching it.
+
 Use `db.stats().cache` to size the cache. `bytes` covers completed entries,
 `pendingBytes` covers copies in progress, and `peakBytes` records the largest
 combined estimate since startup. SQL working memory, active readers and HTTP
@@ -364,6 +369,14 @@ python -m pip install 'pyiceberg[sql-sqlite,pyarrow]' deltalake duckdb
 npm run build
 python benchmarks/interop.py
 ```
+
+### Benchmark repeated scans
+
+After `npm run build`, run `node benchmarks/scans.mjs` to group 32,768 Delta
+orders by store. The benchmark checks the totals on the first query and
+15 repeats against the same snapshot. It reports the first query separately
+from the repeats, along with scan hits and estimated bytes. Pass a row count
+to change the projection size, for example `node benchmarks/scans.mjs 4096`.
 
 ### Benchmark a live dashboard
 

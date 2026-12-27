@@ -291,3 +291,109 @@ test('the per-entry limit controls reuse within the shared budget', async (t) =>
   }
   assert.throws(() => engine({ cacheEntryBytes: 0 }), /cacheEntryBytes/);
 });
+
+test('a 32K-row integer and bigint projection fits the default entry limit', async () => {
+  const cache = new ScanCache(1024 * 1024);
+  const projection = [...columns, { name: 'cost', type: 'bigint' }];
+  let scans = 0;
+  const source = {
+    columns: projection,
+    async *scan() {
+      scans++;
+      for (let start = 0; start < 32768; start += 4096) {
+        yield {
+          rowCount: 4096,
+          vectors: [{ get: (i) => start + i }, { get: (i) => 9007199254740993n + BigInt(start + i) }],
+        };
+      }
+    },
+  };
+  const read = () => Array.fromAsync(cache.wrap(source, {}).scan({ columns: projection }));
+  await Promise.all([read(), read(), read()]);
+  assert.equal(scans, 1);
+  assert.equal(cache.stats().hits, 2);
+  assert.equal(cache.stats().pendingBytes, 0);
+  assert.ok(cache.stats().peakBytes <= 512 * 1024);
+  const batches = await read();
+  assert.equal(batches.length, 8);
+  for (const [index, batch] of batches.entries()) {
+    assert.equal(batch.vectors[0].get(0), index * 4096);
+    assert.equal(batch.vectors[1].get(4095), 9007199254740993n + BigInt(index * 4096 + 4095));
+  }
+});
+
+test('cached numeric vectors preserve nulls, signed bounds and floating point values', async () => {
+  const cache = new ScanCache(8192);
+  const projection = [...columns, { name: 'cost', type: 'bigint' }, { name: 'x', type: 'double' }];
+  const rows = Array.from({ length: 131 }, (_, i) => [
+    [null, -2147483648, 0, 2147483647][i % 4],
+    [-(2n ** 63n), 2n ** 63n - 1n, null, 0n, 42n][i % 5],
+    [-0, NaN, Infinity, -Infinity, null, 1.25, Number.MIN_VALUE][i % 7],
+  ]);
+  const buffers = projection.map((_, i) => rows.map((row) => row[i]));
+  const source = {
+    columns: projection,
+    async *scan() {
+      yield { rowCount: rows.length, vectors: buffers.map(columnVector) };
+      for (const values of buffers) values.fill(null);
+    },
+  };
+  const read = () => Array.fromAsync(cache.wrap(source, {}).scan({ columns: projection }));
+  await read();
+  const [cached] = await read();
+  assert.equal(cache.stats().hits, 1);
+  for (const [i, row] of rows.entries()) {
+    assert.deepEqual(
+      cached.vectors.map((vector) => vector.get(i)),
+      row,
+    );
+  }
+});
+
+test('values that would change in fixed-width storage never produce a lossy cache hit', async () => {
+  for (const [type, value] of [
+    ['integer', 2 ** 31],
+    ['integer', -0],
+    ['bigint', 2n ** 63n],
+  ]) {
+    const cache = new ScanCache(8192);
+    const projection = [{ name: 'value', type }];
+    const source = {
+      columns: projection,
+      async *scan() {
+        yield { rowCount: 128, vectors: [columnVector(Array(128).fill(value))] };
+      },
+    };
+    for (let i = 0; i < 2; i++) {
+      const [batch] = await Array.fromAsync(cache.wrap(source, {}).scan({ columns: projection }));
+      assert.equal(batch.vectors[0].get(0), value);
+    }
+    assert.equal(cache.stats().pendingBytes, 0);
+  }
+});
+
+test('a mixed scan releases staged numeric buffers when a later batch exceeds the budget', async () => {
+  const cache = new ScanCache(8192);
+  const projection = [...columns, { name: 'label', type: 'string' }];
+  let copies = 0;
+  const source = {
+    columns: projection,
+    async *scan() {
+      for (const rowCount of [64, 4096, 64]) {
+        yield {
+          rowCount,
+          vectors: [{ get: () => ++copies }, { get: () => 'ok' }],
+        };
+      }
+    },
+  };
+  const scan = cache.wrap(source, {}).scan({ columns: projection });
+  await scan.next();
+  await scan.next();
+  assert.ok(cache.stats().pendingBytes > 0);
+  await scan.next();
+  assert.equal(cache.stats().pendingBytes, 0);
+  await scan.next();
+  assert.equal(copies, 64);
+  assert.equal(cache.stats().entries, 0);
+});

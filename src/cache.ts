@@ -1,5 +1,6 @@
 import {
   columnVector,
+  type ColumnVector,
   type ScanPredicate,
   type ScanRequest,
   type SqlColumnBatch,
@@ -41,14 +42,60 @@ function scanKey(generation: number, request: ScanRequest) {
   });
 }
 
+const numeric = { integer: Int32Array, bigint: BigInt64Array, double: Float64Array };
+type NumericStorage = (typeof numeric)[keyof typeof numeric];
+type Layout = readonly (NumericStorage | undefined)[];
+
+function copyNumeric(vector: ColumnVector, rows: number, Storage: NumericStorage): ColumnVector | undefined {
+  const values = new Storage(rows);
+  let nulls: Uint8Array | undefined;
+  for (let i = 0; i < rows; i++) {
+    const value = vector.get(i);
+    if (value === null) {
+      nulls ??= new Uint8Array(Math.ceil(rows / 8));
+      nulls[i >> 3] = nulls[i >> 3]! | (1 << (i & 7));
+      continue;
+    }
+    if (values instanceof BigInt64Array) {
+      if (typeof value !== 'bigint') return;
+      values[i] = value;
+    } else {
+      if (typeof value !== 'number') return;
+      values[i] = value;
+    }
+    // Typed arrays silently wrap out-of-range integers and can lose signed zero.
+    if (!Object.is(values[i], value)) return;
+  }
+  const copied = columnVector(values);
+  if (!nulls) return copied;
+  const mask = nulls;
+  return { get: (i) => (mask[i >> 3]! & (1 << (i & 7)) ? null : copied.get(i)) };
+}
+
 // Vectors borrowed from a reader can be backed by a much larger Parquet buffer.
-// Retain just the projected primitive values, with a conservative size estimate.
-function capture(entry: Entry, batch: SqlColumnBatch, budget: number): boolean {
+// Reserve fixed costs for the entire batch before allocating any buffers.
+function capture(entry: Entry, batch: SqlColumnBatch, layout: Layout, budget: number): boolean {
   const { rowCount, vectors } = batch;
-  entry.bytes += 128 + vectors.length * (128 + 32 * rowCount);
+  // Small batches cost less to keep as plain arrays.
+  const packed = rowCount >= 32;
+  entry.bytes += 128;
+  for (let i = 0; i < vectors.length; i++) {
+    const Storage = packed && layout[i];
+    // Include both array wrappers and a possible null bitmap.
+    entry.bytes += Storage
+      ? 512 + Storage.BYTES_PER_ELEMENT * rowCount + Math.ceil(rowCount / 8)
+      : 128 + 32 * rowCount;
+  }
   if (entry.bytes > budget) return false;
-  const copied = [];
-  for (const vector of vectors) {
+  const copied: ColumnVector[] = [];
+  for (const [index, vector] of vectors.entries()) {
+    const Storage = packed && layout[index];
+    if (Storage) {
+      const copy = copyNumeric(vector, rowCount, Storage);
+      if (!copy) return false;
+      copied.push(copy);
+      continue;
+    }
     const values: SqlValue[] = [];
     for (let i = 0; i < rowCount; i++) {
       const value = vector.get(i);
@@ -161,6 +208,9 @@ export class ScanCache {
       return;
     }
 
+    const layout = request.columns.map(({ type }) =>
+      type === 'integer' || type === 'bigint' || type === 'double' ? numeric[type] : undefined,
+    );
     const fill = order !== undefined && !pending ? this.#startFill(key, order) : undefined;
     const release = () => {
       this.#discard(entry);
@@ -172,7 +222,10 @@ export class ScanCache {
       for await (const batch of source.scan(request)) {
         yield batch;
         request.signal?.throwIfAborted();
-        if (cacheable && (epoch !== this.#epoch || this.#entries.has(key) || !this.#stage(entry, batch))) {
+        if (
+          cacheable &&
+          (epoch !== this.#epoch || this.#entries.has(key) || !this.#stage(entry, batch, layout))
+        ) {
           cacheable = false;
           this.#discard(entry);
           fill?.finish('oversized');
@@ -208,10 +261,10 @@ export class ScanCache {
 
   // A paused stream can hold copied batches for its entire lifetime. Account
   // for them alongside completed entries, including concurrent duplicate scans.
-  #stage(entry: Entry, batch?: SqlColumnBatch) {
+  #stage(entry: Entry, batch?: SqlColumnBatch, layout: Layout = []) {
     const others = this.#pendingBytes - (this.#staged.get(entry) ?? 0);
     const available = Math.min(this.#budget - others, this.#entryLimit);
-    if (entry.bytes > available || (batch && !capture(entry, batch, available))) return false;
+    if (entry.bytes > available || (batch && !capture(entry, batch, layout, available))) return false;
     this.#staged.set(entry, entry.bytes);
     this.#pendingBytes = others + entry.bytes;
     while (this.#bytes + this.#pendingBytes > this.#budget) {
