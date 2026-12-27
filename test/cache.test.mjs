@@ -483,3 +483,121 @@ test('a dictionary that grows past the limit drops the entire staged scan', asyn
   assert.equal((await scan.next()).done, true);
   assert.equal(cache.stats().entries, 0);
 });
+
+test('narrower Iceberg and Delta reads reuse only the matching filter and snapshot', async (t) => {
+  const { engine, delta, iceberg } = await fixture(t);
+  const db = engine();
+  await db.query('select * from people where id = 1');
+  await db.query('select * from events where user_id = 1');
+  const before = db.stats().cache;
+  const city = 'select city from people where id = 1';
+  const sum = 'select sum(cost) from events where user_id = $1';
+  assert.deepEqual(await Array.fromAsync(db.stream(city)), [['Oslo']]);
+  assert.deepEqual((await db.query(sum, { parameters: [1] })).rows, [[11n]]);
+  assert.deepEqual(db.stats().cache, { ...before, hits: before.hits + 2 });
+
+  assert.deepEqual((await db.query(sum, { parameters: [2] })).rows, [[19n]]);
+  assert.deepEqual((await db.query('select sum(cost) from events')).rows, [[30n]]);
+  await delta.append([{ user_id: 1, cost: 13n, note: null }]);
+  await iceberg.deleteWhere({ op: 'eq', column: ['id'], value: 1 });
+  assert.deepEqual((await db.query(sum, { parameters: [1] })).rows, [[24n]]);
+  assert.deepEqual((await db.query(city)).rows, []);
+  assert.equal(db.stats().cache.misses, before.misses + 4);
+});
+
+test('a cached projection replays vectors in request order and preserves batch counts', async () => {
+  const cache = new ScanCache(16384);
+  const projection = [...columns, { name: 'tag', type: 'string' }, { name: 'cost', type: 'bigint' }];
+  let scans = 0;
+  const source = {
+    columns: projection,
+    async *scan({ columns }) {
+      scans++;
+      for (const rowCount of [64, 3]) {
+        const data = { n: 7, tag: null, cost: 9007199254740993n };
+        yield {
+          rowCount,
+          vectors: columns.map(({ name }) => columnVector(Array(rowCount).fill(data[name]))),
+        };
+      }
+    },
+  };
+  const read = (columns) => Array.fromAsync(cache.wrap(source, {}).scan({ columns }));
+  await read(projection);
+  for (const selected of [[2, 0], [1], [1, 2, 0], []]) {
+    const batches = await read(selected.map((i) => projection[i]));
+    assert.deepEqual(
+      batches.map((b) => b.rowCount),
+      [64, 3],
+    );
+    for (const { vectors, rowCount } of batches) {
+      assert.deepEqual(
+        vectors.map((v) => v.get(rowCount - 1)),
+        selected.map((i) => [7, null, 9007199254740993n][i]),
+      );
+    }
+  }
+  assert.equal(scans, 1);
+  assert.equal(cache.stats().entries, 1);
+  assert.equal(cache.stats().hits, 4);
+});
+
+test('projection hits refresh the original entry and respect eviction and clear', async () => {
+  const projection = [...columns, { name: 'm', type: 'integer' }];
+  const source = {
+    columns: projection,
+    async *scan({ columns, where }) {
+      yield { rowCount: 1, vectors: columns.map(() => columnVector([where.value])) };
+    },
+  };
+  const read = async (cache, value, selected = projection) => {
+    const where = { op: 'eq', column: ['n'], value };
+    const [batch] = await Array.fromAsync(cache.wrap(source, {}).scan({ columns: selected, where }));
+    assert.equal(batch.vectors[0].get(0), value);
+  };
+  const probe = new ScanCache(4096);
+  await read(probe, 1);
+  const cache = new ScanCache(2 * probe.stats().bytes);
+  await read(cache, 1);
+  await read(cache, 2);
+  await read(cache, 1, columns);
+  await read(cache, 3);
+  await read(cache, 1, columns);
+  assert.equal(cache.stats().hits, 2);
+  assert.equal(cache.stats().evictions, 1);
+  await read(cache, 2, columns);
+  assert.equal(cache.stats().misses, 4);
+  cache.clear();
+  await read(cache, 1, columns);
+  assert.equal(cache.stats().misses, 5);
+});
+
+test(
+  'a paused scan cannot serve a subset and separate projections never combine',
+  { timeout: 3000 },
+  async () => {
+    const cache = new ScanCache(8192);
+    const projection = [...columns, { name: 'm', type: 'integer' }];
+    let scans = 0;
+    const source = {
+      columns: projection,
+      async *scan({ columns }) {
+        const value = ++scans;
+        yield { rowCount: 1, vectors: columns.map(() => columnVector([value])) };
+      },
+    };
+    const read = (columns) => cache.wrap(source, {}).scan({ columns });
+    const paused = read(projection);
+    await paused.next();
+    for (const column of projection) await Array.fromAsync(read([column]));
+    await paused.return();
+    const [wide] = await Array.fromAsync(read(projection));
+    assert.deepEqual(
+      wide.vectors.map((v) => v.get(0)),
+      [4, 4],
+    );
+    const [differentType] = await Array.fromAsync(read([{ name: 'n', type: 'double' }]));
+    assert.equal(differentType.vectors[0].get(0), 5);
+    assert.equal(cache.stats().pendingBytes, 0);
+  },
+);

@@ -20,11 +20,25 @@ type Fill = {
   oversized: boolean;
   finish: (outcome: Outcome) => void;
 };
-type Entry = { bytes: number; batches: SqlColumnBatch[] };
+type Entry = {
+  group: string;
+  projection: string;
+  positions: Map<string, number>;
+  bytes: number;
+  batches: SqlColumnBatch[];
+};
+// Bound the work on an exact miss even for tables with many different projections.
+const maxProjectionChecks = 8;
 const scalar = new Set(['integer', 'bigint', 'double', 'boolean', 'string']);
 
 function dynamic(predicate: ScanPredicate): boolean {
   return predicate.op === 'runtime' || ('predicates' in predicate && predicate.predicates.some(dynamic));
+}
+
+function predicateValue(_key: string, value: unknown) {
+  if (typeof value === 'bigint') return { bigint: String(value) };
+  if (typeof value === 'number' && !Number.isFinite(value)) return { number: String(value) };
+  return value;
 }
 
 function scanKey(generation: number, request: ScanRequest) {
@@ -35,11 +49,9 @@ function scanKey(generation: number, request: ScanRequest) {
     columns.some((c) => !scalar.has(c.type))
   )
     return;
-  return JSON.stringify([generation, columns.map((c) => c.name), where], (_, value) => {
-    if (typeof value === 'bigint') return { bigint: String(value) };
-    if (typeof value === 'number' && !Number.isFinite(value)) return { number: String(value) };
-    return value;
-  });
+  const group = where ? JSON.stringify([generation, where], predicateValue) : String(generation);
+  const fields = columns.map(({ type, name }) => `${type}:${name}`);
+  return { group, fields, projection: JSON.stringify(fields) };
 }
 
 const numeric = { integer: Int32Array, bigint: BigInt64Array, double: Float64Array };
@@ -160,7 +172,8 @@ function capture(entry: Entry, batch: SqlColumnBatch, layout: Layout, budget: nu
 }
 
 export class ScanCache {
-  readonly #entries = new Map<string, Entry>();
+  readonly #lru = new Set<Entry>();
+  readonly #groups = new Map<string, Map<string, Entry>>();
   readonly #budget: number;
   readonly #entryLimit: number;
   #bytes = 0;
@@ -182,7 +195,8 @@ export class ScanCache {
   }
 
   clear() {
-    this.#entries.clear();
+    this.#lru.clear();
+    this.#groups.clear();
     this.#bytes = 0;
     this.#epoch++;
     for (const entry of this.#staged.keys()) this.#discard(entry);
@@ -194,7 +208,7 @@ export class ScanCache {
       hits: this.#hits,
       misses: this.#misses,
       evictions: this.#evictions,
-      entries: this.#entries.size,
+      entries: this.#lru.size,
       bytes: this.#bytes,
       pendingBytes: this.#pendingBytes,
       peakBytes: this.#peakBytes,
@@ -208,26 +222,46 @@ export class ScanCache {
     return { ...source, scan: (request) => this.#scan(source, generation, request, reader) };
   }
 
+  #lookup(group: string, projection: string, fields: string[]) {
+    const candidates = this.#groups.get(group);
+    if (!candidates) return;
+    const exact = candidates.get(projection);
+    if (exact) return { entry: exact, indices: undefined };
+
+    // Select vectors from one complete scan. Separate scans need not share row order.
+    let checked = 0;
+    for (const entry of candidates.values()) {
+      if (++checked > maxProjectionChecks) break;
+      if (!fields.every((field) => entry.positions.has(field))) continue;
+      return { entry, indices: fields.map((field) => entry.positions.get(field)!) };
+    }
+  }
+
   async *#scan(
     source: TableProviderWithCapabilities,
     generation: number,
     request: ScanRequest,
     reader?: ScanReader,
   ) {
-    const key = scanKey(generation, request);
-    if (!key) {
+    const scan = scanKey(generation, request);
+    if (!scan) {
       yield* source.scan(request);
       return;
     }
     request.signal?.throwIfAborted();
     const epoch = this.#epoch;
-    let pending = this.#pending.get(key);
+    const { group, projection, fields } = scan;
+    const key = group + projection;
+    let found = this.#lookup(group, projection, fields);
+    let pending = found ? undefined : this.#pending.get(key);
     // A join may hold one scan open while starting another. Waiting only on
     // earlier readers prevents cycles. Pausable streams never own a fill.
     const order = reader && (reader.order ??= ++this.#order);
     for (let attempt = 0; pending && order !== undefined && pending.order < order; attempt++) {
       const outcome = pending.oversized ? 'oversized' : await pending.readers.wait(request.signal);
       request.signal?.throwIfAborted();
+      found = this.#lookup(group, projection, fields);
+      if (found) break;
       if (outcome === 'oversized') {
         // Avoid copying the same batches up to the size limit for every waiter.
         this.#misses++;
@@ -239,25 +273,28 @@ export class ScanCache {
       if (attempt === 1 || outcome !== 'retry' || epoch !== this.#epoch) break;
       pending = this.#pending.get(key);
     }
-    const found = this.#entries.get(key);
     if (found) {
       this.#hits++;
-      this.#entries.delete(key);
-      this.#entries.set(key, found);
-      for (const batch of found.batches) {
+      const { entry, indices } = found;
+      this.#lru.delete(entry);
+      this.#lru.add(entry);
+      for (const batch of entry.batches) {
         request.signal?.throwIfAborted();
-        yield batch;
+        yield indices ? { rowCount: batch.rowCount, vectors: indices.map((i) => batch.vectors[i]!) } : batch;
       }
       return;
     }
 
     this.#misses++;
-    const entry: Entry = { bytes: 256 + key.length * 2, batches: [] };
-    if (entry.bytes > this.#entryLimit || epoch !== this.#epoch) {
+    // Account for the projection index as well as the serialized keys.
+    const bytes = fields.reduce((n, field) => n + 48 + field.length * 2, 256 + key.length * 2);
+    if (bytes > this.#entryLimit || epoch !== this.#epoch) {
       yield* source.scan(request);
       return;
     }
 
+    const positions = new Map(fields.map((field, i) => [field, i]));
+    const entry: Entry = { group, projection, positions, bytes, batches: [] };
     const layout: Layout = request.columns.map(({ type }) => {
       if (type === 'string' || type === 'boolean') return type;
       return type === 'integer' || type === 'bigint' || type === 'double' ? numeric[type] : undefined;
@@ -275,7 +312,9 @@ export class ScanCache {
         request.signal?.throwIfAborted();
         if (
           cacheable &&
-          (epoch !== this.#epoch || this.#entries.has(key) || !this.#stage(entry, batch, layout))
+          (epoch !== this.#epoch ||
+            this.#groups.get(group)?.has(projection) ||
+            !this.#stage(entry, batch, layout))
         ) {
           cacheable = false;
           this.#discard(entry);
@@ -284,7 +323,8 @@ export class ScanCache {
       }
       // Only a completed scan can be replayed, including an empty one.
       request.signal?.throwIfAborted();
-      if (cacheable && epoch === this.#epoch && !this.#entries.has(key)) this.#publish(key, entry);
+      if (cacheable && epoch === this.#epoch && !this.#groups.get(group)?.has(projection))
+        this.#publish(key, entry);
     } finally {
       request.signal?.removeEventListener('abort', release);
       release();
@@ -319,9 +359,12 @@ export class ScanCache {
     this.#staged.set(entry, entry.bytes);
     this.#pendingBytes = others + entry.bytes;
     while (this.#bytes + this.#pendingBytes > this.#budget) {
-      const oldest = this.#entries.entries().next().value!;
-      this.#entries.delete(oldest[0]);
-      this.#bytes -= oldest[1].bytes;
+      const oldest = this.#lru.values().next().value!;
+      this.#lru.delete(oldest);
+      const group = this.#groups.get(oldest.group)!;
+      group.delete(oldest.projection);
+      if (!group.size) this.#groups.delete(oldest.group);
+      this.#bytes -= oldest.bytes;
       this.#evictions++;
     }
     this.#peakBytes = Math.max(this.#peakBytes, this.#bytes + this.#pendingBytes);
@@ -340,7 +383,10 @@ export class ScanCache {
     if (!this.#staged.has(entry) && !this.#stage(entry)) return;
     this.#staged.delete(entry);
     this.#pendingBytes -= entry.bytes;
-    this.#entries.set(key, entry);
+    this.#lru.add(entry);
+    const group = this.#groups.get(entry.group);
+    if (group) group.set(entry.projection, entry);
+    else this.#groups.set(entry.group, new Map([[entry.projection, entry]]));
     this.#bytes += entry.bytes;
     // A stream or an earlier reader can finish before the original owner.
     this.#pending.get(key)?.finish('ready');

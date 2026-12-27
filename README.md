@@ -141,7 +141,14 @@ db.registerIceberg('stores_at_commit', stores);
 The cache stores complete projected scans of primitive boolean, integer,
 floating-point and string columns up to the entry limit. Keys include the
 table generation, projection, and pushed filters. New commits get a fresh
-generation. Concurrent queries can share a matching scan as soon as it
+generation. After an exact miss, Reyden checks up to eight completed scans
+of the same generation with the same pushed filter. If one contains all
+requested columns with matching names and types, Reyden reuses its vectors
+in the requested order. For example, a cached scan of `store_id, cents`
+can serve `SELECT SUM(cents) FROM orders` without retaining another copy.
+Reyden never combines columns from separate scans.
+
+Concurrent queries can share a matching scan as soon as it
 completes. If the first scan fails or stops early, waiting queries can share one
 replacement scan before reading independently. The original query still reports
 its own error. Each reader keeps its own deadline. Streams use completed entries
@@ -391,6 +398,11 @@ to change the projection size, for example `node benchmarks/scans.mjs 4096`.
 Run `node benchmarks/scans.mjs --labels` to group the same orders by a
 string region and a boolean flag. Both workloads produce 64 groups at the
 default row count.
+
+Run `node benchmarks/scans.mjs --subsets` to alternate between total sales,
+order counts by store, and the original grouped query. This workload uses a
+512 KiB total cache. At 32,768 rows, one complete scan fits and can serve
+all 15 repeats. Add `--labels` to group by region and flag instead.
 
 ### Benchmark a live dashboard
 
