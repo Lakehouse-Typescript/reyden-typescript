@@ -364,6 +364,11 @@ and rejection counts. The `reused` counter records dashboard result hits.
 The JavaScript heap, SQL working memory, scan cache
 and network buffers have separate accounting.
 
+## Handle errors
+
+Import `WarehouseBusyError` from
+`reyden-typescript/errors`. Catch `WarehouseBusyError` for a full queue and use `getSqlErrorCode` for query failures.
+
 ## Development
 
 Run `npm test` for the build, TypeScript consumer checks, table integration
