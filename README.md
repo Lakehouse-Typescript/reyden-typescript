@@ -102,7 +102,9 @@ The cache stores complete projected scans of primitive boolean, integer,
 floating-point and string columns up to 512 KiB per entry. Keys include the
 table generation, projection, and pushed filters. New commits get a fresh
 generation. Concurrent queries can share a matching scan as soon as it
-completes. Each reader keeps its own deadline. Streams use completed entries
+completes. If the first scan fails or stops early, waiting queries can share one
+replacement scan before reading independently. The original query still reports
+its own error. Each reader keeps its own deadline. Streams use completed entries
 and read independently on a miss, so other readers can finish while a consumer
 pauses. Larger scans, runtime filters, and complex types stream through the
 format adapters. SQL expressions run on every query.

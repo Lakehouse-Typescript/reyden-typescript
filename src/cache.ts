@@ -12,7 +12,8 @@ export interface ScanReader {
   order?: number;
 }
 
-type Fill = { order: number; done: Promise<void>; finish: () => void };
+type Outcome = 'ready' | 'retry' | 'oversized';
+type Fill = { order: number; done: Promise<Outcome>; finish: (outcome: Outcome) => void };
 type Entry = { bytes: number; batches: SqlColumnBatch[] };
 const scalar = new Set(['integer', 'bigint', 'double', 'boolean', 'string']);
 
@@ -77,8 +78,7 @@ export class ScanCache {
     this.#entries.clear();
     this.#bytes = 0;
     this.#epoch++;
-    for (const fill of this.#pending.values()) fill.finish();
-    this.#pending.clear();
+    for (const fill of this.#pending.values()) fill.finish('retry');
   }
 
   stats() {
@@ -111,14 +111,23 @@ export class ScanCache {
     }
     request.signal?.throwIfAborted();
     const epoch = this.#epoch;
-    const pending = this.#pending.get(key);
+    let pending = this.#pending.get(key);
     // A join may hold one scan open while starting another. Waiting only on
     // earlier readers prevents cycles. Pausable streams never own a fill.
     const order = reader && (reader.order ??= ++this.#order);
-    if (pending && order !== undefined && pending.order < order) {
-      if (request.signal) await waitFor(pending.done, request.signal);
-      else await pending.done;
+    for (let attempt = 0; pending && order !== undefined && pending.order < order; attempt++) {
+      const outcome = await (request.signal ? waitFor(pending.done, request.signal) : pending.done);
       request.signal?.throwIfAborted();
+      if (outcome === 'oversized') {
+        // Avoid copying the same batches up to the size limit for every waiter.
+        this.#misses++;
+        yield* source.scan(request);
+        return;
+      }
+      // Share one replacement after a failed or partial scan. Repeated LIMIT
+      // queries must not queue behind every other reader in the burst.
+      if (attempt === 1 || outcome !== 'retry' || epoch !== this.#epoch) break;
+      pending = this.#pending.get(key);
     }
     const found = this.#entries.get(key);
     if (found) {
@@ -140,13 +149,7 @@ export class ScanCache {
       return;
     }
 
-    let fill: Fill | undefined;
-    if (order !== undefined && !pending) {
-      const { promise, resolve } = Promise.withResolvers<void>();
-      fill = { order, done: promise, finish: () => resolve() };
-      this.#pending.set(key, fill);
-      request.signal?.addEventListener('abort', fill.finish, { once: true });
-    }
+    const fill = order !== undefined && !pending ? this.#startFill(key, order, request.signal) : undefined;
     try {
       let cacheable = true;
       for await (const batch of source.scan(request)) {
@@ -154,19 +157,36 @@ export class ScanCache {
         if (cacheable && (epoch !== this.#epoch || !capture(entry, batch, budget))) {
           cacheable = false;
           entry.batches.length = 0;
-          fill?.finish();
+          fill?.finish('oversized');
         }
       }
       // Only a completed scan can be replayed, including an empty one.
       request.signal?.throwIfAborted();
       if (cacheable && epoch === this.#epoch && !this.#entries.has(key)) this.#publish(key, entry);
     } finally {
-      if (fill) {
-        request.signal?.removeEventListener('abort', fill.finish);
-        if (this.#pending.get(key) === fill) this.#pending.delete(key);
-        fill.finish();
-      }
+      fill?.finish('retry');
     }
+  }
+
+  #startFill(key: string, order: number, signal?: AbortSignal): Fill {
+    const { promise, resolve } = Promise.withResolvers<Outcome>();
+    const abort = () => fill.finish('retry');
+    const fill: Fill = {
+      order,
+      done: promise,
+      finish: (outcome) => {
+        if (this.#pending.get(key) !== fill) return;
+        // Keep the size decision available until the scan closes.
+        if (outcome !== 'oversized') {
+          this.#pending.delete(key);
+          signal?.removeEventListener('abort', abort);
+        }
+        resolve(outcome);
+      },
+    };
+    this.#pending.set(key, fill);
+    signal?.addEventListener('abort', abort, { once: true });
+    return fill;
   }
 
   #publish(key: string, entry: Entry) {
@@ -178,5 +198,7 @@ export class ScanCache {
     }
     this.#entries.set(key, entry);
     this.#bytes += entry.bytes;
+    // A stream or an earlier reader can finish before the original owner.
+    this.#pending.get(key)?.finish('ready');
   }
 }

@@ -12,7 +12,8 @@ function setup(scan, budget = 4096) {
   const source = { columns, scan };
   const read = (reader = {}, signal) => cache.wrap(source, reader).scan({ columns, signal });
   const values = (reader, signal) => Array.fromAsync(read(reader, signal), (b) => b.vectors[0].get(0));
-  return { cache, read, values };
+  const stream = () => cache.wrap(source).scan({ columns });
+  return { cache, read, values, stream };
 }
 
 test('a burst of mixed-format joins reads each cold projection once', async (t) => {
@@ -60,17 +61,63 @@ test('short, failed and aborted scans release waiters without publishing partial
     const controller = new AbortController();
     const leader = read({}, controller.signal);
     await leader.next();
-    const follower = values();
+    const followers = Promise.all(Array.from({ length: 8 }, () => values()));
     if (reason === 'limit') await leader.return();
     if (reason === 'failure') await assert.rejects(leader.next(), /read failed/);
     if (reason === 'abort') {
       controller.abort();
       await assert.rejects(leader.next(), { name: 'AbortError' });
     }
-    assert.deepEqual(await follower, [1, 2]);
+    for (const rows of await followers) assert.deepEqual(rows, [1, 2]);
     assert.equal(cache.stats().entries, 1);
+    assert.equal(cache.stats().hits, 7);
     assert.equal(scans, 2);
   }
+});
+
+test(
+  'a completed stream serves waiting and new readers while the first scan is blocked',
+  { timeout: 3000 },
+  async () => {
+    let scans = 0;
+    const { read, values, cache, stream } = setup(async function* () {
+      scans++;
+      yield batch(1);
+      yield batch(2);
+    });
+    const leader = read();
+    await leader.next();
+    const waiting = values();
+    // Streams do not own a fill, but can finish and publish one first.
+    await Array.fromAsync(stream());
+    assert.deepEqual(await waiting, [1, 2]);
+    assert.deepEqual(await values(), [1, 2]);
+    assert.equal(scans, 2);
+    assert.equal(cache.stats().hits, 2);
+    await leader.return();
+  },
+);
+
+test('a second short scan lets the remaining waiters read independently', { timeout: 3000 }, async () => {
+  let scans = 0;
+  const { read, cache } = setup(async function* () {
+    scans++;
+    yield batch(1);
+  });
+  const leader = read();
+  await leader.next();
+  const replacement = read();
+  const first = replacement.next();
+  const others = [read(), read()];
+  const pending = others.map((cursor) => cursor.next());
+  await leader.return();
+  await first;
+  assert.equal(scans, 2);
+  await replacement.return();
+  await Promise.all(pending);
+  assert.equal(scans, 4);
+  await Promise.all(others.map((cursor) => cursor.return()));
+  assert.equal(cache.stats().entries, 0);
 });
 
 test('clearing during a scan wakes waiters and keeps pre-clear reads out of the cache', async () => {
@@ -110,6 +157,25 @@ test('a self-join and an oversized scan can continue while a cursor is paused', 
   assert.deepEqual(await follower, [1, 2]);
   await leader.return();
   assert.equal(large.cache.stats().entries, 0);
+});
+
+test('readers skip copying batches once a matching scan exceeds the budget', async () => {
+  let copies = 0;
+  const { read, cache } = setup(async function* () {
+    yield { rowCount: 1, vectors: [{ get: () => ++copies }] };
+    yield batch(2);
+    yield batch(3);
+  }, 768);
+  const leader = read();
+  await leader.next();
+  const waiting = Array.fromAsync(read());
+  await leader.next();
+  await leader.next();
+  assert.equal((await waiting).length, 3);
+  assert.equal((await Array.fromAsync(read())).length, 3);
+  assert.equal(copies, 1);
+  assert.equal(cache.stats().misses, 3);
+  await leader.return();
 });
 
 test('readers can recover as soon as the original scan is aborted', async () => {
