@@ -457,4 +457,15 @@ eviction in isolation. It fills 128, 1,024 and 8,192 statement slots and
 reports the median time for 1,024 cache hits across seven rounds at each
 capacity. These timings exclude SQL execution and HTTP traffic.
 
+### Measure cache reuse
+
+The cache suite counts physical scans when several readers request the same
+projection. It checks a 128K-row dashboard, late integer widening and
+cancellation of a waiting reader.
+
+```sh
+npm run build
+node --test test/cache.test.mjs
+```
+
 [Apache License 2.0](LICENSE)
