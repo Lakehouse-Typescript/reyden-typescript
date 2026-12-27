@@ -518,26 +518,34 @@ test('a mixed scan releases staged numeric buffers when a later batch exceeds th
   assert.equal(cache.stats().entries, 0);
 });
 
-test('concurrent dashboard scans reuse packed labels and nullable flags within 512 KiB', async () => {
+test('16 readers share 128K rows of labels, flags and amounts within 512 KiB', async () => {
   const cache = new ScanCache(1024 * 1024);
   const projection = [
     { name: 'region', type: 'string' },
     { name: 'active', type: 'boolean' },
     { name: 'cents', type: 'bigint' },
   ];
-  const labels = [null, '', 'Hà Nội', '東京', '🚲', '__proto__'];
+  const labels = [
+    null,
+    '',
+    'Hà Nội',
+    '東京',
+    '🚲',
+    '__proto__',
+    ...Array.from({ length: 26 }, (_, i) => 'region-' + i),
+  ];
   const flags = [false, null, true, false, true];
   let scans = 0;
   const source = {
     columns: projection,
     async *scan() {
       scans++;
-      for (let start = 0; start < 32768; start += 4096) {
+      for (let start = 0; start < 131072; start += 4096) {
         const regions = Array.from({ length: 4096 }, (_, i) => labels[(start + i) % labels.length]);
         const active = Array.from({ length: 4096 }, (_, i) => flags[(start + i) % flags.length]);
         yield {
           rowCount: 4096,
-          vectors: [columnVector(regions), columnVector(active), { get: (i) => BigInt(start + i) }],
+          vectors: [columnVector(regions), columnVector(active), { get: (i) => BigInt((start + i) % 7919) }],
         };
         // The adapter can reuse both buffers after yielding a batch.
         regions.fill('changed');
@@ -556,28 +564,68 @@ test('concurrent dashboard scans reuse packed labels and nullable flags within 5
     for (let i = 0; i < rowCount; i++, row++) {
       assert.equal(vectors[0].get(i), labels[row % labels.length]);
       assert.equal(vectors[1].get(i), flags[row % flags.length]);
-      assert.equal(vectors[2].get(i), BigInt(row));
+      assert.equal(vectors[2].get(i), BigInt(row % 7919));
     }
   }
-  assert.equal(row, 32768);
+  assert.equal(row, 131072);
 });
 
-test('dictionary codes preserve the last distinct string across width boundaries', async () => {
-  for (const rowCount of [255, 256, 65535, 65536]) {
-    const cache = new ScanCache(8 * 1024 * 1024, 8 * 1024 * 1024);
-    const columns = [{ name: 'label', type: 'string' }];
-    const source = {
-      columns,
-      async *scan() {
-        yield { rowCount, vectors: [{ get: (i) => String(i) }] };
-      },
-    };
-    const read = () => Array.fromAsync(cache.wrap(source, {}).scan({ columns }));
-    await read();
-    const [batch] = await read();
-    assert.equal(cache.stats().hits, 1);
-    for (let i = 0; i < rowCount; i++) assert.equal(batch.vectors[0].get(i), String(i));
+async function replayBytes(type, batches, budget = 8 * 1024 * 1024) {
+  const cache = new ScanCache(budget, budget);
+  const columns = [{ name: 'v', type }];
+  const source = {
+    columns,
+    async *scan() {
+      for (const values of batches) yield { rowCount: values.length, vectors: [columnVector(values)] };
+    },
+  };
+  const read = () => Array.fromAsync(cache.wrap(source, {}).scan({ columns }));
+  await read();
+  const replay = await read();
+  const { hits, entries, pendingBytes, peakBytes, bytes } = cache.stats();
+  assert.equal(hits, entries);
+  assert.equal(pendingBytes, 0);
+  assert.ok(peakBytes <= budget);
+  assert.equal(replay.length, batches.length);
+  for (const [index, { vectors, rowCount }] of replay.entries()) {
+    assert.equal(rowCount, batches[index].length);
+    for (let i = 0; i < rowCount; i++) assert.equal(vectors[0].get(i), batches[index][i]);
   }
+  return bytes;
+}
+
+test('dictionary codes widen only for new labels and charge the wider buffer', async () => {
+  for (const [distinct, width] of [
+    [255, 1],
+    [65535, 2],
+  ]) {
+    const labels = Array.from({ length: distinct }, (_, i) => String(i));
+    labels.push(null, '0', '1', '1');
+    const narrow = await replayBytes('string', [labels]);
+    assert.ok(narrow > 0);
+    labels[labels.length - 2] = 'new';
+    const wide = narrow + width * labels.length + 48 + 2 * 'new'.length;
+    assert.equal(await replayBytes('string', [labels], wide), wide);
+    assert.equal(await replayBytes('string', [labels], wide - 1), 0);
+  }
+});
+
+test('adjacent dictionaries share matching strings and charge changed labels in full', async () => {
+  const labels = Array.from({ length: 64 }, (_, i) => (i % 2 ? 'Oslo' : 'Lima'));
+  const reversed = labels.toReversed();
+  const shared = await replayBytes('string', [labels, labels]);
+  assert.ok(shared > 0);
+  assert.equal(await replayBytes('string', [labels, reversed], shared), 0);
+  assert.ok((await replayBytes('string', [labels, reversed])) > shared);
+});
+
+test('packed flags charge a final partial byte and replay all three states', async () => {
+  const flags = Array.from({ length: 36 }, (_, i) => [true, false, null][i % 3]);
+  const bytes = (rows, budget) => replayBytes('boolean', [flags.slice(0, rows)], budget);
+  const full = await bytes(32);
+  assert.ok(full > 0);
+  assert.equal(await bytes(33, full), 0);
+  for (let rows = 33; rows <= 36; rows++) assert.equal(await bytes(rows, full + 1), full + 1);
 });
 
 test('a dictionary that grows past the limit drops the entire staged scan', async () => {

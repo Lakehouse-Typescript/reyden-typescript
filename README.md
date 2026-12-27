@@ -166,11 +166,14 @@ For batches of at least 32 rows, the cache uses typed arrays. Each integer
 column uses the smallest signed width that fits the batch, 1, 2 or 4 bytes
 per row. Bigints can also use 8 bytes and always replay as JavaScript
 `bigint` values. Doubles use 8 bytes per row. Numeric columns add a bitmap
-only when the batch contains nulls in that column. Booleans use one byte
-per row, including a code for null. Each string column stores
-distinct labels once per batch and uses 1, 2 or 4 bytes per row for their
-codes. The estimate includes batch and vector overhead. The cache stores a scan only when every value fits exactly and each
-dictionary fits the budget. Other scans continue directly from the source.
+only when the batch contains nulls in that column. Booleans use two bits
+per row, including a code for null. Each string column uses one byte per
+row for up to 255 distinct non-null labels in a batch, two bytes through
+65,535 labels, and four bytes beyond that. Adjacent batches can share
+strings that have the same dictionary code and value in the same column.
+The estimate includes batch and vector overhead. The cache stores a scan only
+when every value fits exactly and each dictionary fits the budget. Other
+scans continue directly from the source.
 
 Use `db.stats().cache` to size the cache. `bytes` covers completed entries,
 `pendingBytes` covers copies in progress, and `peakBytes` records the largest
@@ -420,7 +423,9 @@ for one miss and 15 hits within the default 512 KiB entry limit.
 Run `node benchmarks/scans.mjs 131072 --subsets` to alternate between total sales,
 order counts by store, and the original grouped query. This workload uses a
 512 KiB total cache. One complete scan fits and can serve all 15 repeats.
-Use `node benchmarks/scans.mjs 65536 --subsets --labels` for region and flag.
+Use `node benchmarks/scans.mjs 131072 --subsets --labels` for region and flag.
+The 32 region names repeat in the same order in each batch. Check that
+the grouped query and both narrower projections share one cache entry.
 
 ### Benchmark a live dashboard
 

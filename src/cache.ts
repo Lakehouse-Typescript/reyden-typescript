@@ -63,49 +63,66 @@ function scanKey(generation: number, request: ScanRequest) {
   return { group, fields, projection: JSON.stringify(fields), columns };
 }
 
-// Zero is reserved for null. Size for the worst case of one distinct label per row.
-function stringCodes(rows: number) {
-  return rows <= 255 ? Uint8Array : rows <= 65535 ? Uint16Array : Uint32Array;
-}
+type LabelVector = ColumnVector & { labelAt?(code: number): string | null | undefined };
 
 function copyStrings(
   vector: ColumnVector,
   rows: number,
   entry: Entry,
   budget: number,
-): ColumnVector | undefined {
-  const Codes = stringCodes(rows);
-  const codes = new Codes(rows);
+  previous: LabelVector | undefined,
+): LabelVector | undefined {
+  // Code zero is null. Widen only when a new label needs a larger code.
+  let codes: Uint8Array | Uint16Array | Uint32Array = new Uint8Array(rows);
   const labels: (string | null)[] = [null];
   const ids = new Map<string, number>();
   for (let i = 0; i < rows; i++) {
-    const value = vector.get(i);
+    let value = vector.get(i);
     if (value === null) continue;
     if (typeof value !== 'string') return;
     let id = ids.get(value);
     if (id === undefined) {
-      // Charge for the dictionary slot, string header and UTF-16 payload.
-      entry.bytes += 48 + value.length * 2;
-      if (entry.bytes > budget) return;
       id = labels.length;
+      // Adjacent batches often encounter labels in the same order. Reuse
+      // a matching string and charge only the new dictionary slot.
+      const prior = previous?.labelAt?.(id);
+      if (prior === value) {
+        value = prior;
+        entry.bytes += 16;
+      } else {
+        entry.bytes += 48 + value.length * 2;
+      }
+      if (entry.bytes > budget) return;
+      if (id === 256 || id === 65536) {
+        // Both transitions double the buffer size.
+        entry.bytes += codes.byteLength;
+        if (entry.bytes > budget) return;
+        codes = id === 256 ? new Uint16Array(codes) : new Uint32Array(codes);
+      }
       labels.push(value);
       ids.set(value, id);
     }
     codes[i] = id;
   }
   const dictionary = columnVector(labels);
-  return { get: (i) => dictionary.get(codes[i]!) };
+  return { get: (i) => dictionary.get(codes[i]!), labelAt: (id) => labels[id] };
 }
 
 function copyBooleans(vector: ColumnVector, rows: number): ColumnVector | undefined {
-  const codes = new Uint8Array(rows);
+  // Four two-bit codes per byte. Zero is null, one is false and two is true.
+  const codes = new Uint8Array(Math.ceil(rows / 4));
   for (let i = 0; i < rows; i++) {
     const value = vector.get(i);
     if (value === null) continue;
     if (typeof value !== 'boolean') return;
-    codes[i] = value ? 2 : 1;
+    codes[i >> 2] = codes[i >> 2]! | ((value ? 2 : 1) << ((i & 3) * 2));
   }
-  return { get: (i) => (codes[i] === 0 ? null : codes[i] === 2) };
+  return {
+    get(i) {
+      const code = (codes[i >> 2]! >> ((i & 3) * 2)) & 3;
+      return code === 0 ? null : code === 2;
+    },
+  };
 }
 
 function copyNumeric(
@@ -186,7 +203,7 @@ function capture(
   for (let i = 0; i < vectors.length; i++) {
     const type = packed && columns[i]?.type;
     if (!type) entry.bytes += 128 + 32 * rowCount;
-    else if (type === 'string') entry.bytes += 512 + stringCodes(rowCount).BYTES_PER_ELEMENT * rowCount;
+    else if (type === 'boolean') entry.bytes += 512 + Math.ceil(rowCount / 4);
     else entry.bytes += 512 + (type === 'double' ? 8 : 1) * rowCount;
   }
   if (entry.bytes > budget) return false;
@@ -196,7 +213,7 @@ function capture(
     if (type) {
       const copy =
         type === 'string'
-          ? copyStrings(vector, rowCount, entry, budget)
+          ? copyStrings(vector, rowCount, entry, budget, entry.batches.at(-1)?.vectors[index])
           : type === 'boolean'
             ? copyBooleans(vector, rowCount)
             : copyNumeric(vector, rowCount, type, entry, budget);
