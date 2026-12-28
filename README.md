@@ -2,9 +2,11 @@
 
 Join Apache Iceberg and Delta Lake tables in one Node.js process. Run read-only SQL, watch for committed changes and serve concurrent dashboard queries over HTTP. Each result records the table versions it read.
 
-Node.js 22.15+ · [SQL and HTTP guide](GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
+Node.js 22.15+ · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/reyden-typescript/blob/main/FEATURES.md) · [SQL and HTTP guide](GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
-## Try a live dashboard
+<a id="try-a-live-dashboard"></a>
+
+## Quick start
 
 Run the [dashboard demo](examples/demo.mjs) from the checkout.
 

@@ -6,7 +6,7 @@
     "type": "git",
     "url": "git+https://github.com/Lakehouse-Typescript/reyden-typescript.git"
   },
-  "homepage": "https://github.com/Lakehouse-Typescript/reyden-typescript",
+  "homepage": "https://github.com/Lakehouse-Typescript/reyden-typescript#readme",
   "bugs": {
     "url": "https://github.com/Lakehouse-Typescript/reyden-typescript/issues"
   },
@@ -30,7 +30,7 @@
     "reyden-ts": "dist/cli.js",
     "reyden-typescript": "dist/cli.js"
   },
-  "files": ["dist/", "examples/", "README.md", "LICENSE"],
+  "files": ["dist/", "examples/", "README.md", "FEATURES.md", "GUIDE.md", "LICENSE"],
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "prepack": "npm run build",
