@@ -83,6 +83,14 @@ export interface WatchOptions extends Omit<QueryOptions, 'fresh'> {
   readonly intervalMs?: number;
   /** Reuse totals across append-only Delta versions for eligible SUM and COUNT queries. */
   readonly incremental?: boolean;
+  /** Opt in to bounded retries of the first read and subsequent polls. */
+  readonly retry?: {
+    readonly maxRetries: number;
+    /** Defaults to the watch interval. The warehouse slot is free during this delay. */
+    readonly delayMs?: number;
+    /** The first retry is 1. A successful poll resets the counter. */
+    readonly shouldRetry: (error: unknown, retry: number) => boolean;
+  };
 }
 
 export interface Result extends QueryResult {
@@ -261,32 +269,59 @@ export class Reyden {
   ): AsyncGenerator<Result, void, unknown> {
     try {
       const interval = integer('intervalMs', options.intervalMs ?? 1000, 1, 2_147_483_647);
-      const read = { ...options, fresh: true };
-      const views = new Map<string, View>();
+      const { retry, ...query } = options;
+      if (retry !== undefined && typeof retry?.shouldRetry !== 'function')
+        throw new TypeError('Expected retry.shouldRetry to be a function');
+      const maxRetries = retry === undefined ? 0 : integer('retry.maxRetries', retry.maxRetries);
+      const delay = integer('retry.delayMs', retry?.delayMs ?? interval, 1, 2_147_483_647);
+      const read = { ...query, fresh: true };
       const aggregate =
         options.incremental && options.parameters === undefined
           ? aggregateWatch(sql, this.#limits)
           : undefined;
-      const initial = await this.#run(read, (signal, timing) =>
-        this.#collect(sql, read, signal, timing, views, aggregate),
-      );
-      const live = Object.keys(initial.snapshots).filter((name) => this.#tables.get(name)!.live);
-      yield initial;
-      if (!live.length) return;
-
+      // Compare with the last delivered result. A read can fail after metadata
+      // has advanced, and the retry must still scan that same snapshot.
+      let published: Map<string, string> | undefined;
+      let failures = 0;
       for (;;) {
-        await sleep(interval, undefined, { signal: options.signal });
-        const update = await this.#run(read, async (signal, timing) => {
-          const next = await resolveTables(this.#tables, live, signal, true);
-          let changed = false;
-          for (const [index, name] of live.entries()) {
-            if (views.get(name)?.identity !== next[index]!.identity) changed = true;
-            views.set(name, next[index]!);
-          }
-          // The refresh and its query share one admission and deadline.
-          if (changed) return this.#collect(sql, read, signal, timing, views, aggregate);
-        });
-        if (update) yield update;
+        if (published || failures)
+          await sleep(failures ? delay : interval, undefined, { signal: options.signal });
+        const views = new Map<string, View>();
+        let result: Result | undefined;
+        try {
+          result = await this.#run(read, async (signal, timing) => {
+            const last = published;
+            if (last) {
+              const live = [...last.keys()];
+              const tables = read.allowedTables ? this.#visibleTables(read.allowedTables) : this.#tables;
+              // Let the planner report a changed grant before calling a revoked loader.
+              if (live.every((name) => tables.has(name))) {
+                const next = await resolveTables(tables, live, signal, true);
+                if (live.every((name, i) => last.get(name) === next[i]!.identity)) return;
+                for (const [i, name] of live.entries()) views.set(name, next[i]!);
+              }
+            }
+            return this.#collect(sql, read, signal, timing, views, aggregate);
+          });
+        } catch (error) {
+          if (
+            options.signal?.aborted ||
+            !retry ||
+            failures >= maxRetries ||
+            retry.shouldRetry(error, failures + 1) !== true
+          )
+            throw error;
+          failures++;
+          continue;
+        }
+        failures = 0;
+        if (!result) continue;
+        published = new Map();
+        for (const name of Object.keys(result.snapshots)) {
+          if (this.#tables.get(name)!.live) published.set(name, views.get(name)!.identity);
+        }
+        yield result;
+        if (!published.size) return;
       }
     } catch (error) {
       if (!closedByCaller(error, close)) throw error;

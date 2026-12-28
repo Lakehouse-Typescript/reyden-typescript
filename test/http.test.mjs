@@ -6,7 +6,7 @@ import { promisify } from 'node:util';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { createReydenServer } from 'reyden-typescript/http';
 import { Reyden } from 'reyden-typescript';
-import { fixture, dashboard } from './fixture.mjs';
+import { fixture, dashboard, forkEvents } from './fixture.mjs';
 
 const path = '/api/2.0/sql/warehouses/local/statements';
 async function listen(t, db, options) {
@@ -554,6 +554,22 @@ test('dashboard reuse follows commits, parameters, limits and explicit refresh',
   assert.deepEqual((await query(0)).result.data_array, [['Paris', '19']]);
   assert.equal(await reused(), 2);
   assert.deepEqual(await request(undefined, path + '/' + first.statement_id), first);
+});
+
+test('dashboard reuse distinguishes two Delta histories with the same version', async (t) => {
+  const { original, restored } = await forkEvents(t);
+  let table = original;
+  const db = new Reyden().registerDelta('events', async () => table);
+  const statement = 'SELECT SUM(cost) FROM events';
+  const request = await listen(t, db, { sharedDashboards: [statement] });
+  const prior = await request({ statement });
+  assert.deepEqual(prior.result.data_array, [['31']]);
+  table = restored;
+  assert.deepEqual((await request({ statement })).result.data_array, [['530']]);
+  assert.equal((await request(undefined, '/metrics')).statements.reused, 0);
+  assert.deepEqual((await request({ statement })).result.data_array, [['530']]);
+  assert.equal((await request(undefined, '/metrics')).statements.reused, 1);
+  assert.deepEqual(await request(undefined, path + '/' + prior.statement_id), prior);
 });
 
 test('a retained result is the only backing store for approved dashboards', async (t) => {

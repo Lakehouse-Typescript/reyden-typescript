@@ -43,6 +43,37 @@ deadline. Pass an `AbortSignal` as `signal` to cancel a pending read or poll.
 When using an iterator directly, `await updates.return()` closes a watch or
 stream even while `next()` waits. Check `done` before reading `value`.
 
+### Recover from a temporary outage
+
+By default a watch reports the first error to the caller. Set `retry` to keep
+the same iterator open through selected failures. For example, a catalog
+loader can identify a temporary outage with its own error class.
+
+```ts
+class CatalogUnavailable extends Error {}
+
+const updates = db.watch(sql, {
+  parameters: [1000n],
+  intervalMs: 500,
+  retry: {
+    maxRetries: 3,
+    delayMs: 1000,
+    shouldRetry: (error) => error instanceof CatalogUnavailable,
+  },
+});
+for await (const result of updates) console.log(result.snapshots, result.rows);
+```
+
+Each retry gets a fresh timeout and reads the latest live inputs. Reyden
+compares them with the last result delivered to the caller, so a failed scan
+can retry the same version. A successful check resets the budget, including
+when the inputs stay unchanged. The synchronous `shouldRetry(error, retry)`
+callback receives a one-based retry number. The first read follows the same
+policy. The final error reaches the caller when the budget runs out.
+
+The delay defaults to `intervalMs` and leaves the warehouse slot available
+to other queries. Both `return()` and an abort signal interrupt the wait.
+
 ### Refresh totals after a Delta append
 
 Use `incremental: true` to carry forward the previous totals and read newly
@@ -69,6 +100,14 @@ path. The default watch behavior continues to run the original SQL on every
 change.
 
 ### Choose freshness
+
+For live Delta tables, Reyden checks the active files as well as the table
+ID and version. After restoring a backup, a fresh read picks up a different
+file set even if both histories reached the same version. Watches publish
+the new rows and shared dashboards start using them. Earlier statement IDs
+keep their original pages. Keep each data file immutable at its recorded path.
+For a custom loader with its own versioning scheme, use
+[`registerSnapshot`](#serve-an-indexed-view) and include that revision in the identity.
 
 - Register a path or file URL to follow the latest commits. By default each
   statement checks metadata. Concurrent readers share an in-flight check.

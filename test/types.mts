@@ -20,7 +20,13 @@ export async function typedTables() {
 }
 
 export async function typedCursors(db: Reyden) {
-  const watch = db.watch('select 1', { incremental: true });
+  const watch = db.watch('select 1', {
+    incremental: true,
+    retry: {
+      maxRetries: 2,
+      shouldRetry: (error, attempt) => error instanceof Error && error.name === 'TimeoutError' && attempt < 3,
+    },
+  });
   const update = await watch.next();
   // @ts-expect-error A completed watch has no result.
   update.value.rows;

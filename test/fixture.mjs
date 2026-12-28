@@ -1,7 +1,7 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import { cp, mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { createTable, s } from 'delta-typescript';
+import { createTable, openTable, s } from 'delta-typescript';
 import { defineSchema, required } from 'iceberg-typescript';
 import { LocalTable } from 'iceberg-typescript/table';
 import { Reyden } from 'reyden-typescript';
@@ -34,3 +34,13 @@ export async function fixture(t) {
 
 export const dashboard =
   'SELECT p.city, SUM(e.cost) AS total FROM people p JOIN events e ON p.id=e.user_id GROUP BY p.city ORDER BY total DESC';
+
+// The two copies have identical table IDs and log versions, with different last commits.
+export async function forkEvents(t) {
+  const { events, delta } = await fixture(t);
+  const backup = events + '-backup';
+  await cp(events, backup, { recursive: true });
+  const original = await delta.append([{ user_id: 1, cost: 1n, note: null }]);
+  const restored = await (await openTable(backup)).append([{ user_id: 1, cost: 500n, note: null }]);
+  return { events, backup, original, restored };
+}

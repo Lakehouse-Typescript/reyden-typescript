@@ -1,4 +1,5 @@
-import { openTable, type DeltaTable } from 'delta-typescript';
+import { createHash } from 'node:crypto';
+import { openTable, DeltaTable } from 'delta-typescript';
 import { deltaSource } from 'delta-typescript/sql';
 import { LocalTable, type IcebergTable } from 'iceberg-typescript/table';
 import { icebergSource, type TableProviderWithCapabilities } from 'iceberg-sql';
@@ -119,6 +120,54 @@ export function icebergTable(input: IcebergInput, options: IcebergOptions) {
   );
 }
 
+// Immutable native handles can be returned on many consecutive polls.
+const deltaIdentities = new WeakMap<DeltaTable, string>();
+
+function deltaIdentity(
+  table: DeltaHandle & Partial<Pick<DeltaTable, 'files' | 'protocol'>>,
+  signal: AbortSignal,
+) {
+  const cached = table instanceof DeltaTable && deltaIdentities.get(table);
+  if (cached) return cached;
+  const metadata = table.metadata;
+  const protocol = table.protocol;
+  const digest = createHash('sha256');
+  digest.update(
+    JSON.stringify([
+      metadata.id,
+      String(table.version),
+      metadata.schemaString,
+      metadata.partitionColumns,
+      Object.entries(metadata.configuration).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
+      protocol?.minReaderVersion,
+      protocol?.readerFeatures?.slice().sort(),
+    ]),
+  );
+
+  // A backup can fork at the same UUID and version. Normalize the active file
+  // set so writing a checkpoint alone (reordering actions or widening longs)
+  // keeps the same view. No Parquet data is read.
+  if (typeof table.files === 'function') {
+    const entries = table.files().map((file) => {
+      signal.throwIfAborted();
+      const dv = file.deletionVector;
+      return JSON.stringify([
+        file.path,
+        String(file.size),
+        String(file.modificationTime),
+        Object.keys(file.partitionValues)
+          .sort()
+          .map((key) => [key, file.partitionValues[key]]),
+        dv && [dv.storageType, dv.pathOrInlineDv, dv.offset ?? null, dv.sizeInBytes, String(dv.cardinality)],
+      ]);
+    });
+    for (const entry of entries.sort()) digest.update(entry);
+  }
+  const identity = digest.digest('hex');
+  if (table instanceof DeltaTable) deltaIdentities.set(table, identity);
+  return identity;
+}
+
 export function deltaTable(input: DeltaInput, options: DeltaOptions) {
   const version = versionId('version', options.version);
   return new TableBinding(
@@ -133,7 +182,7 @@ export function deltaTable(input: DeltaInput, options: DeltaOptions) {
           : await resolved.atVersion(version);
       signal.throwIfAborted();
       return {
-        identity: JSON.stringify([table.metadata.id, String(table.version)]),
+        identity: deltaIdentity(table, signal),
         snapshot: { format: 'delta', version: table.version },
         source: deltaSource(table),
         delta: table,
