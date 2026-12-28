@@ -4,9 +4,19 @@ import { LocalTable, type IcebergTable } from 'iceberg-typescript/table';
 import { icebergSource, type TableProviderWithCapabilities } from 'iceberg-sql';
 import { integer, Waiters } from './scheduler.js';
 
-export type IcebergInput = string | URL | IcebergTable<string | undefined>;
-export type DeltaInput =
-  string | URL | (Parameters<typeof deltaSource>[0] & Pick<DeltaTable, 'version' | 'metadata' | 'atVersion'>);
+import type { RestTable, TableIdentifier } from 'iceberg-typescript/rest';
+
+export type IcebergHandle = IcebergTable<string | undefined> | RestTable;
+export type DeltaHandle = Parameters<typeof deltaSource>[0] &
+  Pick<DeltaTable, 'version' | 'metadata' | 'atVersion'>;
+export type TableLoader<T> = (signal: AbortSignal) => Promise<T>;
+export type IcebergInput = string | URL | IcebergHandle | TableLoader<IcebergHandle>;
+export type DeltaInput = string | URL | DeltaHandle | TableLoader<DeltaHandle>;
+
+export interface IcebergCatalog {
+  loadTable(identifier: TableIdentifier, options: { signal: AbortSignal }): Promise<IcebergHandle>;
+}
+export type { TableIdentifier };
 export interface IcebergOptions {
   readonly snapshotId?: bigint | number;
 }
@@ -18,7 +28,46 @@ export type TableSnapshot =
   | { readonly format: 'iceberg'; readonly snapshotId: bigint | null }
   | { readonly format: 'delta'; readonly version: bigint };
 
+/** The host must provide a stable identity for the entire immutable view, including its schema. */
+export interface SnapshotProvider {
+  readonly identity: string;
+  readonly snapshot: TableSnapshot;
+  readonly source: Pick<
+    TableProviderWithCapabilities,
+    'columns' | 'scan' | 'estimatedRows' | 'supportsPredicatePushdown'
+  >;
+}
+
+export function snapshotTable(load: TableLoader<SnapshotProvider>) {
+  return new TableBinding(true, async (signal) => {
+    const { identity, snapshot, source } = await load(signal);
+    signal.throwIfAborted();
+    if (typeof identity !== 'string' || !identity)
+      throw new TypeError('A snapshot provider needs an identity');
+    const delta = snapshot.format === 'delta';
+    const version = delta ? snapshot.version : snapshot.snapshotId;
+    if (
+      (!delta && snapshot.format !== 'iceberg') ||
+      ((delta || version !== null) && (typeof version !== 'bigint' || version < 0n))
+    )
+      throw new TypeError('Expected a Delta version or Iceberg snapshot ID');
+    // Only pass the read surface into the planner. Keep final predicate checks in SQL.
+    return {
+      identity: JSON.stringify([identity, snapshot.format, String(version)]),
+      snapshot: { ...snapshot },
+      source: {
+        columns: source.columns,
+        estimatedRows: source.estimatedRows,
+        supportsPredicatePushdown: source.supportsPredicatePushdown,
+        exactColumnPredicates: false,
+        scan: source.scan.bind(source),
+      },
+    };
+  });
+}
+
 interface Loaded {
+  generation?: object;
   identity: string;
   snapshot: TableSnapshot;
   source: TableProviderWithCapabilities;
@@ -39,52 +88,66 @@ function versionId(name: string, value?: number | bigint) {
 
 export function icebergTable(input: IcebergInput, options: IcebergOptions) {
   const id = versionId('snapshotId', options.snapshotId);
-  return new TableBinding(location(input) && id === undefined, async () => {
-    const table = location(input) ? await LocalTable.open(input) : input;
-    const metadata = table.metadata;
-    if (id !== undefined && !metadata.snapshots?.some((s) => BigInt(s['snapshot-id']) === id)) {
-      throw new RangeError(`Unknown Iceberg snapshot ${id}`);
-    }
-    const current = metadata['current-snapshot-id'];
-    const snapshotId = id ?? (current == null || current === -1n ? null : BigInt(current));
-    return {
-      identity: JSON.stringify([
-        metadata['table-uuid'],
-        table.metadataLocation,
-        String(snapshotId),
-        metadata['current-schema-id'],
-      ]),
-      snapshot: { format: 'iceberg', snapshotId },
-      source: icebergSource(table, id === undefined ? {} : { snapshotId: id, useSnapshotSchema: true }),
-    };
-  });
+  return new TableBinding(
+    (location(input) || typeof input === 'function') && id === undefined,
+    async (signal) => {
+      const table = location(input)
+        ? await LocalTable.open(input)
+        : typeof input === 'function'
+          ? await input(signal)
+          : input;
+      signal.throwIfAborted();
+      const metadata = table.metadata;
+      if (id !== undefined && !metadata.snapshots?.some((s) => BigInt(s['snapshot-id']) === id)) {
+        throw new RangeError(`Unknown Iceberg snapshot ${id}`);
+      }
+      const current = metadata['current-snapshot-id'];
+      const snapshotId = id ?? (current == null || current === -1n ? null : BigInt(current));
+      return {
+        identity: JSON.stringify([
+          metadata['table-uuid'],
+          table.metadataLocation,
+          String(snapshotId),
+          metadata['current-schema-id'],
+        ]),
+        snapshot: { format: 'iceberg', snapshotId },
+        source: icebergSource(table, id === undefined ? {} : { snapshotId: id, useSnapshotSchema: true }),
+      };
+    },
+  );
 }
 
 export function deltaTable(input: DeltaInput, options: DeltaOptions) {
   const version = versionId('version', options.version);
-  return new TableBinding(location(input) && version === undefined, async () => {
-    const table = location(input)
-      ? await openTable(input, version === undefined ? {} : { version })
-      : version === undefined
-        ? input
-        : await input.atVersion(version);
-    return {
-      identity: JSON.stringify([table.metadata.id, String(table.version)]),
-      snapshot: { format: 'delta', version: table.version },
-      source: deltaSource(table),
-    };
-  });
+  return new TableBinding(
+    (location(input) || typeof input === 'function') && version === undefined,
+    async (signal) => {
+      const resolved = typeof input === 'function' ? await input(signal) : input;
+      signal.throwIfAborted();
+      const table = location(resolved)
+        ? await openTable(resolved, version === undefined ? {} : { version })
+        : version === undefined
+          ? resolved
+          : await resolved.atVersion(version);
+      signal.throwIfAborted();
+      return {
+        identity: JSON.stringify([table.metadata.id, String(table.version)]),
+        snapshot: { format: 'delta', version: table.version },
+        source: deltaSource(table),
+      };
+    },
+  );
 }
 
 export class TableBinding {
   readonly live: boolean;
-  readonly #load: () => Promise<Loaded>;
+  readonly #load: TableLoader<Loaded>;
   #current?: Loaded;
-  #running: Waiters<Loaded> | undefined;
+  #running: { readers: Waiters<Loaded>; controller: AbortController } | undefined;
   #next: Waiters<Loaded> | undefined;
   #checked = 0;
 
-  constructor(live: boolean, load: () => Promise<Loaded>) {
+  constructor(live: boolean, load: TableLoader<Loaded>) {
     this.live = live;
     this.#load = load;
   }
@@ -95,11 +158,18 @@ export class TableBinding {
 
   async resolve(signal: AbortSignal, fresh = false) {
     signal.throwIfAborted();
-    if (this.#running && !(fresh && this.live)) return this.#running.wait(signal);
+    if (this.#running && !this.#running.controller.signal.aborted && !(fresh && this.live))
+      return this.#running.readers.wait(signal);
     // A fresh reader may share a check that has yet to start. Serialize checks
     // so a slow read can never overwrite a more recent view.
     if (!this.#next) {
-      this.#next = new Waiters<Loaded>();
+      const readers = new Waiters<Loaded>((reason) => {
+        // Give a reader already admitted by the scheduler a chance to attach.
+        queueMicrotask(() => {
+          if (!readers.size && this.#running?.readers === readers) this.#running.controller.abort(reason);
+        });
+      });
+      this.#next = readers;
       if (!this.#running) queueMicrotask(() => void this.#refresh());
     }
     return this.#next.wait(signal);
@@ -110,12 +180,22 @@ export class TableBinding {
       const readers = this.#next;
       this.#next = undefined;
       if (!readers.size) return;
-      this.#running = readers;
+      const controller = new AbortController();
+      this.#running = { readers, controller };
       const started = performance.now();
       try {
-        const next = await this.#load();
+        // Detach from an uncooperative loader when the last reader leaves. Its late
+        // result must never replace the view installed by a subsequent refresh.
+        const { signal } = controller;
+        const next = await new Promise<Loaded>((resolve, reject) => {
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+          this.#load(signal).then(resolve, reject);
+        });
+        signal.throwIfAborted();
         this.#checked = started;
-        if (this.#current?.identity !== next.identity) this.#current = next;
+        // A fresh handle can carry renewed storage credentials for unchanged data.
+        const generation = this.#current?.identity === next.identity ? this.#current.generation : {};
+        this.#current = { ...next, generation: generation ?? {} };
         readers.settle({ value: this.#current });
       } catch (error) {
         readers.settle({ error });

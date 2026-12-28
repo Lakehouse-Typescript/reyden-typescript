@@ -15,6 +15,7 @@ export function integer(name: string, value: number, min = 0, max = Number.MAX_S
 
 // Canceled readers detach immediately, even if the underlying I/O stalls.
 export class Waiters<T> {
+  constructor(private readonly onEmpty?: (reason: unknown) => void) {}
   readonly #readers = new Set<(result: { value: T } | { error: unknown }) => void>();
 
   get size() {
@@ -26,6 +27,7 @@ export class Waiters<T> {
       signal?.throwIfAborted();
       const abort = () => {
         this.#readers.delete(finish);
+        if (!this.#readers.size) this.onEmpty?.(signal!.reason);
         reject(signal!.reason);
       };
       const finish = (result: { value: T } | { error: unknown }) => {

@@ -43,3 +43,13 @@ export function typedServer(warehouse: Reyden, authenticate: Authenticate) {
     sharedDashboards: ['select count(*) from orders'],
   });
 }
+
+export async function liveCatalog(db: Reyden, catalog: import('iceberg-typescript/rest').RestCatalog) {
+  const id = { namespace: ['sales'], name: 'items' };
+  db.registerIcebergCatalog('items', catalog, id);
+  db.registerIceberg('more_items', (signal) => catalog.loadTable(id, { signal }));
+  db.registerDelta('live_orders', async (signal) => {
+    signal.throwIfAborted();
+    return (await import('delta-typescript')).openTable('./orders');
+  });
+}

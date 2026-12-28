@@ -16,8 +16,13 @@ import { ScanCache, type ScanReader } from './cache.js';
 import { Scheduler, integer } from './scheduler.js';
 import {
   icebergTable,
+  snapshotTable,
+  type TableLoader,
+  type SnapshotProvider,
   deltaTable,
   type IcebergInput,
+  type IcebergCatalog,
+  type TableIdentifier,
   type IcebergOptions,
   type DeltaInput,
   type DeltaOptions,
@@ -42,7 +47,19 @@ export {
   formatTimestamp,
 } from 'iceberg-sql';
 export type { SqlValue, SqlRow, SqlLimits, IcebergColumn, PlanStep, AnalyzedPlanStep } from 'iceberg-sql';
-export type { IcebergInput, IcebergOptions, DeltaInput, DeltaOptions, TableSnapshot } from './tables.js';
+export type {
+  IcebergInput,
+  IcebergOptions,
+  DeltaInput,
+  DeltaOptions,
+  TableSnapshot,
+  SnapshotProvider,
+  TableLoader,
+  IcebergCatalog,
+  IcebergHandle,
+  DeltaHandle,
+  TableIdentifier,
+} from './tables.js';
 
 export interface WarehouseOptions {
   readonly concurrency?: number;
@@ -143,6 +160,22 @@ export class Reyden {
     return this.#add(name, icebergTable(table, options));
   }
 
+  /** Follow catalog commits, or supply snapshotId for a repeatable historical view. */
+  registerIcebergCatalog(
+    name: string,
+    catalog: IcebergCatalog,
+    identifier: TableIdentifier,
+    options: IcebergOptions = {},
+  ): this {
+    const table = { namespace: [...identifier.namespace], name: identifier.name };
+    return this.registerIceberg(name, (signal) => catalog.loadTable(table, { signal }), options);
+  }
+
+  /** Load a single read-only view from a trusted host such as Optima. */
+  registerSnapshot(name: string, load: TableLoader<SnapshotProvider>): this {
+    return this.#add(name, snapshotTable(load));
+  }
+
   registerDelta(name: string, table: DeltaInput, options: DeltaOptions = {}): this {
     return this.#add(name, deltaTable(table, options));
   }
@@ -222,7 +255,7 @@ export class Reyden {
           const next = await Promise.all(live.map((name) => this.#tables.get(name)!.resolve(signal, true)));
           let changed = false;
           for (const [index, name] of live.entries()) {
-            if (views.get(name) !== next[index]) changed = true;
+            if (views.get(name)?.identity !== next[index]!.identity) changed = true;
             views.set(name, next[index]!);
           }
           // The refresh and its query share one admission and deadline.
@@ -413,7 +446,7 @@ export class Reyden {
                 scan: view.source.scan,
                 snapshotForStatement() {
                   snapshots[name] = { ...view.snapshot };
-                  return cache.wrap(view.source, reader);
+                  return cache.wrap(view.source, reader, view.generation);
                 },
               }
             : deferred(name),

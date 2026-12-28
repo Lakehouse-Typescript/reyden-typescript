@@ -246,7 +246,7 @@ export class ScanCache {
   #hits = 0;
   #misses = 0;
   #evictions = 0;
-  readonly #generations = new WeakMap<TableProviderWithCapabilities, number>();
+  readonly #generations = new WeakMap<object, number>();
   readonly #pending = new Map<string, Fill>();
   #generation = 0;
   #order = 0;
@@ -278,10 +278,14 @@ export class ScanCache {
     };
   }
 
-  wrap(source: TableProviderWithCapabilities, reader?: ScanReader): TableProviderWithCapabilities {
+  wrap(
+    source: TableProviderWithCapabilities,
+    reader?: ScanReader,
+    identity: object = source,
+  ): TableProviderWithCapabilities {
     if (!this.#budget) return source;
-    const generation = this.#generations.get(source) ?? ++this.#generation;
-    this.#generations.set(source, generation);
+    const generation = this.#generations.get(identity) ?? ++this.#generation;
+    this.#generations.set(identity, generation);
     return { ...source, scan: (request) => this.#scan(source, generation, request, reader) };
   }
 
