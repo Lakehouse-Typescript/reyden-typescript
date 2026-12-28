@@ -43,6 +43,31 @@ deadline. Pass an `AbortSignal` as `signal` to cancel a pending read or poll.
 When using an iterator directly, `await updates.return()` closes a watch or
 stream even while `next()` waits. Check `done` before reading `value`.
 
+### Refresh totals after a Delta append
+
+Use `incremental: true` to carry forward the previous totals and read newly
+appended Parquet files on the next watch update.
+
+```ts
+const totals = db.watch(
+  'SELECT store_id, SUM(cents) AS sales, COUNT(*) AS orders FROM orders GROUP BY store_id ORDER BY store_id',
+  { incremental: true, intervalMs: 500 },
+);
+for await (const { rows, snapshots } of totals) console.log(snapshots, rows);
+```
+
+The first read runs the full query. One live Delta table can supply up to
+eight integer sums and counts, including `COUNT(column)`. Use simple column
+names, with an optional leading group key and optional ordering by that key.
+The watch retains a private copy of up to 10,000 result rows. Scan limits
+cover the entire logical input, including rows represented by earlier totals.
+
+Reyden compares the table metadata, protocol, schema and complete ordered list
+of prior file actions before reading an appended suffix. Deletes, rewrites,
+schema changes, `db.clearCache()` and other query shapes use the full query
+path. The default watch behavior continues to run the original SQL on every
+change.
+
 ### Choose freshness
 
 - Register a path or file URL to follow the latest commits. By default each

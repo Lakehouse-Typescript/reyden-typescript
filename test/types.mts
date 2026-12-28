@@ -20,7 +20,7 @@ export async function typedTables() {
 }
 
 export async function typedCursors(db: Reyden) {
-  const watch = db.watch('select 1');
+  const watch = db.watch('select 1', { incremental: true });
   const update = await watch.next();
   // @ts-expect-error A completed watch has no result.
   update.value.rows;

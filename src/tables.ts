@@ -67,6 +67,7 @@ export function snapshotTable(load: TableLoader<SnapshotProvider>) {
 }
 
 interface Loaded {
+  delta?: DeltaHandle;
   generation?: object;
   identity: string;
   snapshot: TableSnapshot;
@@ -134,6 +135,7 @@ export function deltaTable(input: DeltaInput, options: DeltaOptions) {
         identity: JSON.stringify([table.metadata.id, String(table.version)]),
         snapshot: { format: 'delta', version: table.version },
         source: deltaSource(table),
+        delta: table,
       };
     },
   );

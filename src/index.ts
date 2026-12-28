@@ -14,6 +14,7 @@ import {
 } from 'iceberg-sql';
 import { ScanCache, type ScanReader } from './cache.js';
 import { Scheduler, integer } from './scheduler.js';
+import { aggregateWatch, type AggregateWatch } from './incremental.js';
 import {
   icebergTable,
   snapshotTable,
@@ -80,6 +81,8 @@ export interface QueryOptions extends QueryExecutionOptions {
 
 export interface WatchOptions extends Omit<QueryOptions, 'fresh'> {
   readonly intervalMs?: number;
+  /** Reuse totals across append-only Delta versions for eligible SUM and COUNT queries. */
+  readonly incremental?: boolean;
 }
 
 export interface Result extends QueryResult {
@@ -242,8 +245,12 @@ export class Reyden {
       const interval = integer('intervalMs', options.intervalMs ?? 1000, 1, 2_147_483_647);
       const read = { ...options, fresh: true };
       const views = new Map<string, View>();
+      const aggregate =
+        options.incremental && options.parameters === undefined
+          ? aggregateWatch(sql, this.#limits)
+          : undefined;
       const initial = await this.#run(read, (signal, timing) =>
-        this.#collect(sql, read, signal, timing, views),
+        this.#collect(sql, read, signal, timing, views, aggregate),
       );
       const live = Object.keys(initial.snapshots).filter((name) => this.#tables.get(name)!.live);
       yield initial;
@@ -259,7 +266,7 @@ export class Reyden {
             views.set(name, next[index]!);
           }
           // The refresh and its query share one admission and deadline.
-          if (changed) return this.#collect(sql, read, signal, timing, views);
+          if (changed) return this.#collect(sql, read, signal, timing, views, aggregate);
         });
         if (update) yield update;
       }
@@ -274,14 +281,27 @@ export class Reyden {
     signal: AbortSignal,
     { started, queueMs }: Timing,
     views: Map<string, View>,
+    aggregate?: AggregateWatch,
   ): Promise<Result> {
+    const epoch = this.#cacheEpoch;
+    if (aggregate && this.#visibleTables(options.allowedTables).has(aggregate.name)) {
+      const view = views.get(aggregate.name);
+      const result = view && (await aggregate.refresh(view, epoch, options, signal));
+      if (view && result) {
+        aggregate.save(view, result, epoch);
+        const snapshots: Record<string, TableSnapshot> = Object.create(null);
+        snapshots[aggregate.name] = { ...view.snapshot };
+        return { ...result, snapshots, queueMs, elapsedMs: performance.now() - started };
+      }
+    }
     const { value, snapshots } = await this.#prepare(
       sql,
       options,
       signal,
       (session) => session.query(sql, { ...options, signal }),
-      { views },
+      { views, aggregate },
     );
+    if (aggregate && snapshots[aggregate.name]) aggregate.save(views.get(aggregate.name)!, value, epoch);
     return { ...value, snapshots, queueMs, elapsedMs: performance.now() - started };
   }
 
@@ -401,7 +421,8 @@ export class Reyden {
     {
       views = new Map<string, View>(),
       streaming = false,
-    }: { views?: Map<string, View>; streaming?: boolean } = {},
+      aggregate,
+    }: { views?: Map<string, View>; streaming?: boolean; aggregate?: AggregateWatch | undefined } = {},
   ) {
     const reader: ScanReader | undefined = streaming ? undefined : {};
     const cache = this.#cache;
@@ -446,7 +467,8 @@ export class Reyden {
                 scan: view.source.scan,
                 snapshotForStatement() {
                   snapshots[name] = { ...view.snapshot };
-                  return cache.wrap(view.source, reader, view.generation);
+                  const source = cache.wrap(view.source, reader, view.generation);
+                  return aggregate?.name === name ? aggregate.track(source) : source;
                 },
               }
             : deferred(name),
