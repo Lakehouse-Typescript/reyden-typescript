@@ -143,6 +143,74 @@ test('a failed refresh can be retried and disallowed inputs are never loaded', a
   assert.equal(calls, 2);
 });
 
+for (const mode of ['query', 'watch']) {
+  test(
+    `a failed ${mode} refresh releases stalled siblings before a fresh retry`,
+    { timeout: 10000 },
+    async (t) => {
+      const { iceberg, delta } = await fixture(t);
+      const stalled = Promise.withResolvers();
+      const started = Promise.withResolvers();
+      const failure = new Error('catalog offline');
+      let checks = 0;
+      let loads = 0;
+      const db = new Reyden({ concurrency: 1 })
+        .registerIceberg('people', async () => {
+          if (++checks === 2) {
+            await started.promise;
+            throw failure;
+          }
+          return iceberg;
+        })
+        .registerDelta('events', async (signal) => {
+          if (++loads !== 2) return delta;
+          started.resolve(signal);
+          return stalled.promise;
+        });
+      const watch = db.watch(dashboard, { intervalMs: 1 });
+      t.after(() => {
+        stalled.resolve(delta);
+        return watch.return();
+      });
+      const run = () => (mode === 'query' ? db.query(dashboard) : watch.next().then(({ value }) => value));
+      const first = await run();
+      await assert.rejects(run(), (error) => error === failure);
+      assert.equal((await started.promise).aborted, true);
+      assert.equal(db.stats().running, 0);
+      assert.deepEqual((await db.query(dashboard, { fresh: true })).rows, first.rows);
+      assert.equal(loads, 3);
+    },
+  );
+}
+
+test('a failed join keeps a shared refresh alive for an independent reader', async (t) => {
+  const { iceberg, delta } = await fixture(t);
+  const failing = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const shared = Promise.withResolvers();
+  let checks = 0;
+  let loads = 0;
+  const db = new Reyden()
+    .registerIceberg('people', async () => (++checks === 1 ? iceberg : failing.promise))
+    .registerDelta('events', async (signal) => {
+      if (++loads === 1) return delta;
+      started.resolve(signal);
+      return shared.promise;
+    });
+  await db.query(dashboard);
+  const join = db.query(dashboard);
+  const signal = await started.promise;
+  const reader = db.query('SELECT SUM(cost) FROM events');
+  await new Promise(setImmediate);
+  failing.reject(new Error('catalog offline'));
+  await assert.rejects(join, /catalog offline/);
+  assert.equal(signal.aborted, false);
+  shared.resolve(delta);
+  assert.deepEqual((await reader).rows, [[30n]]);
+  assert.equal(loads, 2);
+  assert.equal(db.stats().running, 0);
+});
+
 test('external snapshots keep SQL filtering and cache entries track the version', async () => {
   let version = 1n,
     scans = 0;

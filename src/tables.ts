@@ -26,6 +26,7 @@ export interface DeltaOptions {
 
 export type TableSnapshot =
   | { readonly format: 'iceberg'; readonly snapshotId: bigint | null }
+  | { readonly format: 'enzyme'; readonly version: bigint }
   | { readonly format: 'delta'; readonly version: bigint };
 
 /** The host must provide a stable identity for the entire immutable view, including its schema. */
@@ -44,11 +45,11 @@ export function snapshotTable(load: TableLoader<SnapshotProvider>) {
     signal.throwIfAborted();
     if (typeof identity !== 'string' || !identity)
       throw new TypeError('A snapshot provider needs an identity');
-    const delta = snapshot.format === 'delta';
-    const version = delta ? snapshot.version : snapshot.snapshotId;
+    const versioned = snapshot.format === 'delta' || snapshot.format === 'enzyme';
+    const version = versioned ? snapshot.version : snapshot.snapshotId;
     if (
-      (!delta && snapshot.format !== 'iceberg') ||
-      ((delta || version !== null) && (typeof version !== 'bigint' || version < 0n))
+      (!versioned && snapshot.format !== 'iceberg') ||
+      ((versioned || version !== null) && (typeof version !== 'bigint' || version < 0n))
     )
       throw new TypeError('Expected a Delta version or Iceberg snapshot ID');
     // Only pass the read surface into the planner. Keep final predicate checks in SQL.

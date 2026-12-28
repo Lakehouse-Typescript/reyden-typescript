@@ -94,6 +94,24 @@ export interface Result extends QueryResult {
 type Timing = { started: number; queueMs: number };
 type View = Awaited<ReturnType<TableBinding['resolve']>>;
 
+async function resolveTables(
+  tables: ReadonlyMap<string, TableBinding>,
+  names: readonly string[],
+  signal: AbortSignal,
+  fresh = false,
+) {
+  if (names.length === 1) return [await tables.get(names[0]!)!.resolve(signal, fresh)];
+  const group = new AbortController();
+  const reader = AbortSignal.any([signal, group.signal]);
+  try {
+    return await Promise.all(names.map((name) => tables.get(name)!.resolve(reader, fresh)));
+  } catch (error) {
+    // Detach just this statement's waiters. Other readers can still finish the same refresh.
+    group.abort(error);
+    throw error;
+  }
+}
+
 // Bound the digest input, the number of statements and the I/O per statement.
 const maxHintSqlLength = 8192;
 const maxHints = 64;
@@ -259,7 +277,7 @@ export class Reyden {
       for (;;) {
         await sleep(interval, undefined, { signal: options.signal });
         const update = await this.#run(read, async (signal, timing) => {
-          const next = await Promise.all(live.map((name) => this.#tables.get(name)!.resolve(signal, true)));
+          const next = await resolveTables(this.#tables, live, signal, true);
           let changed = false;
           for (const [index, name] of live.entries()) {
             if (views.get(name)?.identity !== next[index]!.identity) changed = true;
@@ -447,9 +465,7 @@ export class Reyden {
     if (names && names.every((name) => tables.has(name))) {
       const missing = names.filter((name) => !views.has(name));
       if (missing.length) {
-        const loaded = await Promise.all(
-          missing.map((name) => tables.get(name)!.resolve(signal, options.fresh)),
-        );
+        const loaded = await resolveTables(tables, missing, signal, options.fresh);
         for (const [i, name] of missing.entries()) views.set(name, loaded[i]!);
       }
     }

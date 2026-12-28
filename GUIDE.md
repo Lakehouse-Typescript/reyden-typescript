@@ -124,6 +124,30 @@ A trusted loader returns a snapshot, a scan provider and an identity that covers
 schema and visible data. Keep the view immutable for the duration of each scan. Reyden keys
 the cache by identity and version and checks predicates after the provider selects files.
 
+### Serve an Enzyme materialized view
+
+Install the local `enzyme-typescript` archive alongside Reyden. Enzyme maintains
+the SQL result and Reyden uses each published version for cache invalidation.
+
+```ts
+import { Enzyme } from 'enzyme-typescript';
+import { Reyden } from 'reyden-typescript';
+
+const engine = new Enzyme({ checkpoint: './views.sqlite' }).registerDelta('orders', './orders');
+try {
+  const sales = engine.view('sales', 'SELECT city, SUM(cents) AS total FROM orders GROUP BY city');
+  const db = new Reyden().registerSnapshot('sales', signal => sales.snapshotProvider(signal));
+  const result = await db.query('SELECT * FROM sales ORDER BY total DESC');
+  console.log(result.rows, result.snapshots.sales);
+} finally {
+  engine.close();
+}
+```
+
+Each snapshot carries `format: 'enzyme'` and the committed bigint version.
+Use `db.watch()` to follow new versions. Keep the engine open for the lifetime of
+the watch. The same view can also feed Lakeflow through its own consumer cursor.
+
 ### Read a catalog snapshot
 
 For a catalog-managed Iceberg table, use the committed metadata location
