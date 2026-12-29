@@ -1,4 +1,5 @@
 import { hash } from 'node:crypto';
+import { deserialize, serialize } from 'node:v8';
 import { setTimeout as sleep } from 'node:timers/promises';
 import {
   SqlSession,
@@ -12,6 +13,7 @@ import {
   type PlanStep,
   type AnalyzedPlanStep,
 } from 'iceberg-sql';
+import { hiveTable, HiveLookups, type HiveMetastore, type HiveTableOptions } from './hive.js';
 import { ScanCache, type ScanReader } from './cache.js';
 import { Scheduler, integer } from './scheduler.js';
 import { aggregateWatch, type AggregateWatch } from './incremental.js';
@@ -31,6 +33,7 @@ import {
   type TableSnapshot,
 } from './tables.js';
 
+export type { HiveMetastore, HiveTableOptions } from './hive.js';
 export { WarehouseBusyError } from './scheduler.js';
 export {
   getSqlErrorCode,
@@ -102,6 +105,23 @@ export interface Result extends QueryResult {
 type Timing = { started: number; queueMs: number };
 type View = Awaited<ReturnType<TableBinding['resolve']>>;
 
+function hasObjects(row: SqlRow) {
+  return row.some((value) => value !== null && typeof value === 'object');
+}
+
+// The SQL engine can return a parameter itself in a result row. Copy nested
+// values, including the visible bytes of views into much larger shared buffers.
+function copyObjects(row: SqlRow): SqlRow {
+  return deserialize(serialize(row));
+}
+
+function bindOptions<T extends QueryOptions>(options: T): T {
+  const copy = { ...options };
+  const values = copy.parameters;
+  if (values === undefined) return copy;
+  return { ...copy, parameters: hasObjects(values) ? copyObjects(values) : values.slice() };
+}
+
 async function resolveTables(
   tables: ReadonlyMap<string, TableBinding>,
   names: readonly string[],
@@ -168,6 +188,7 @@ function cancellable<T>(
 
 export class Reyden {
   readonly #tables = new Map<string, TableBinding>();
+  readonly #hive = new HiveLookups();
   #hints: Map<string, string[]> | undefined;
   readonly #scheduler: Scheduler;
   readonly #cache: ScanCache;
@@ -200,6 +221,11 @@ export class Reyden {
     return this.registerIceberg(name, (signal) => catalog.loadTable(table, { signal }), options);
   }
 
+  /** Follow the Iceberg metadata pointer or Delta table location published in Hive. */
+  registerHive(name: string, metastore: HiveMetastore, options: HiveTableOptions): this {
+    return this.#add(name, hiveTable(this.#hive, metastore, options));
+  }
+
   /** Load a single read-only view from a trusted host such as Optima. */
   registerSnapshot(name: string, load: TableLoader<SnapshotProvider>): this {
     return this.#add(name, snapshotTable(load));
@@ -228,6 +254,7 @@ export class Reyden {
   }
 
   async query(sql: string, options: QueryOptions = {}): Promise<Result> {
+    options = bindOptions(options);
     return this.#run(options, (signal, timing) => this.#collect(sql, options, signal, timing, new Map()));
   }
 
@@ -237,6 +264,7 @@ export class Reyden {
     options: QueryOptions,
     read: (stream: QueryStream, signal: AbortSignal, snapshotKey: () => string) => Promise<T>,
   ) {
+    options = bindOptions(options);
     return this.#run(options, async (signal) => {
       const epoch = this.#cacheEpoch;
       const views = new Map<string, View>();
@@ -259,6 +287,7 @@ export class Reyden {
 
   /** Emit the first result, then refresh on changes to the referenced live tables. */
   watch(sql: string, options: WatchOptions = {}): AsyncGenerator<Result, void, unknown> {
+    options = bindOptions(options);
     return cancellable(options.signal, (signal, close) => this.#watch(sql, { ...options, signal }, close));
   }
 
@@ -301,7 +330,9 @@ export class Reyden {
                 for (const [i, name] of live.entries()) views.set(name, next[i]!);
               }
             }
-            return this.#collect(sql, read, signal, timing, views, aggregate);
+            // Keep the watch's original bindings private across versions and retries.
+            const current = read.parameters && hasObjects(read.parameters) ? bindOptions(read) : read;
+            return this.#collect(sql, current, signal, timing, views, aggregate);
           });
         } catch (error) {
           if (
@@ -359,6 +390,7 @@ export class Reyden {
   }
 
   async explain(sql: string, options: QueryOptions = {}): Promise<PlanStep> {
+    options = bindOptions(options);
     return this.#run(options, async (signal) => {
       const plan = await this.#prepare(sql, options, signal, (session) =>
         session.explain(sql, { ...options, signal }),
@@ -368,6 +400,7 @@ export class Reyden {
   }
 
   async explainAnalyze(sql: string, options: QueryOptions = {}): Promise<AnalyzedPlanStep> {
+    options = bindOptions(options);
     return this.#run(options, async (signal) => {
       const plan = await this.#prepare(sql, options, signal, (session) =>
         session.explainAnalyze(sql, { ...options, signal }),
@@ -377,6 +410,7 @@ export class Reyden {
   }
 
   stream(sql: string, options: QueryOptions = {}): AsyncGenerator<SqlRow, void, unknown> {
+    options = bindOptions(options);
     return cancellable(options.signal, (signal, close) => this.#stream(sql, { ...options, signal }, close));
   }
 
@@ -410,9 +444,10 @@ export class Reyden {
       check();
       signal.addEventListener('abort', abort, { once: true });
       try {
+        const isolate = options.parameters && hasObjects(options.parameters);
         for await (const row of value.rows) {
           check();
-          yield row;
+          yield isolate && hasObjects(row) ? copyObjects(row) : row;
           check();
         }
         check();

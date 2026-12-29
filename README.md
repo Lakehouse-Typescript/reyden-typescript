@@ -1,6 +1,6 @@
-# Reyden TypeScript — Live SQL dashboards for Iceberg and Delta Lake
+# Reyden TypeScript
 
-Join Apache Iceberg and Delta Lake tables in one Node.js process. Run read-only SQL, watch for committed changes and serve concurrent dashboard queries over HTTP. Each result records the table versions it read.
+Join Apache Iceberg and Delta Lake tables in a live SQL dashboard. Reyden runs in a single Node.js process and reports which table versions each query read. Use read-only SQL from TypeScript or over HTTP.
 
 Node.js 22.15+ · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/reyden-typescript/blob/main/FEATURES.md) · [SQL and HTTP guide](GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
@@ -8,20 +8,25 @@ Node.js 22.15+ · [Quick start](#quick-start) · [Features](https://github.com/L
 
 ## Quick start
 
-Run the [dashboard demo](examples/demo.mjs) from the checkout.
+Run the [dashboard demo](examples/demo.mjs) from the repository root. It joins store locations in Iceberg with orders in Delta Lake.
 
 ```sh
 npm ci
 npm run demo
 ```
 
-The demo joins Iceberg stores with Delta orders. Berlin leads with 2,500 cents. A new Delta commit moves Oslo from 1,800 to 3,300 cents and into first place.
+Berlin starts in the lead. A new order worth 1,500 cents puts Oslo ahead.
 
-Look at `cache.hits` after 32 concurrent reads to see how often queries shared a scan. The demo removes its temporary tables on exit.
+| City | First read | After the Delta commit |
+| --- | ---: | ---: |
+| Berlin | 2,500 cents | 2,500 cents |
+| Oslo | 1,800 cents | 3,300 cents |
+
+After 32 concurrent reads, `cache.hits` shows how often queries reused cached data. The demo removes its temporary tables on exit.
 
 ## Query your tables
 
-After building, replace the paths with your Iceberg and Delta table directories.
+Replace the paths below with your table directories. The query joins `orders.store_id` to `stores.id` and totals orders worth at least 1,000 cents by city.
 
 ```ts
 import { Reyden } from 'reyden-typescript';
@@ -41,6 +46,6 @@ console.log(result.columns, result.rows, result.snapshots);
 console.log(result.elapsedMs, result.queueMs, db.stats());
 ```
 
-Rows follow column order. Use `db.watch()` to follow new commits or `db.explainAnalyze()` to inspect an execution plan.
+Each row follows the order of `result.columns`. Check `result.snapshots` for the versions behind the report. Use `db.watch()` to follow new commits or `db.explainAnalyze()` to inspect the query plan.
 
 [CLI](GUIDE.md#cli) · [Serve a local application](GUIDE.md#serve-a-local-application) · [Benchmarks](GUIDE.md#benchmark-a-live-dashboard)

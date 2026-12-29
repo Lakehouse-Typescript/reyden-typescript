@@ -70,6 +70,7 @@ export function snapshotTable(load: TableLoader<SnapshotProvider>) {
 
 interface Loaded {
   delta?: DeltaHandle;
+  deltaLocation?: string;
   generation?: object;
   identity: string;
   snapshot: TableSnapshot;
@@ -89,6 +90,25 @@ function versionId(name: string, value?: number | bigint) {
   return BigInt(value);
 }
 
+export function icebergView(table: IcebergHandle, id?: bigint): Loaded {
+  const metadata = table.metadata;
+  if (id !== undefined && !metadata.snapshots?.some((s) => BigInt(s['snapshot-id']) === id)) {
+    throw new RangeError(`Unknown Iceberg snapshot ${id}`);
+  }
+  const current = metadata['current-snapshot-id'];
+  const snapshotId = id ?? (current == null || current === -1n ? null : BigInt(current));
+  return {
+    identity: JSON.stringify([
+      metadata['table-uuid'],
+      table.metadataLocation,
+      String(snapshotId),
+      metadata['current-schema-id'],
+    ]),
+    snapshot: { format: 'iceberg', snapshotId },
+    source: icebergSource(table, id === undefined ? {} : { snapshotId: id, useSnapshotSchema: true }),
+  };
+}
+
 export function icebergTable(input: IcebergInput, options: IcebergOptions) {
   const id = versionId('snapshotId', options.snapshotId);
   return new TableBinding(
@@ -100,22 +120,7 @@ export function icebergTable(input: IcebergInput, options: IcebergOptions) {
           ? await input(signal)
           : input;
       signal.throwIfAborted();
-      const metadata = table.metadata;
-      if (id !== undefined && !metadata.snapshots?.some((s) => BigInt(s['snapshot-id']) === id)) {
-        throw new RangeError(`Unknown Iceberg snapshot ${id}`);
-      }
-      const current = metadata['current-snapshot-id'];
-      const snapshotId = id ?? (current == null || current === -1n ? null : BigInt(current));
-      return {
-        identity: JSON.stringify([
-          metadata['table-uuid'],
-          table.metadataLocation,
-          String(snapshotId),
-          metadata['current-schema-id'],
-        ]),
-        snapshot: { format: 'iceberg', snapshotId },
-        source: icebergSource(table, id === undefined ? {} : { snapshotId: id, useSnapshotSchema: true }),
-      };
+      return icebergView(table, id);
     },
   );
 }
@@ -168,6 +173,15 @@ function deltaIdentity(
   return identity;
 }
 
+export function deltaView(table: DeltaHandle, signal: AbortSignal): Loaded {
+  return {
+    identity: deltaIdentity(table, signal),
+    snapshot: { format: 'delta', version: table.version },
+    source: deltaSource(table),
+    delta: table,
+  };
+}
+
 export function deltaTable(input: DeltaInput, options: DeltaOptions) {
   const version = versionId('version', options.version);
   return new TableBinding(
@@ -181,12 +195,7 @@ export function deltaTable(input: DeltaInput, options: DeltaOptions) {
           ? resolved
           : await resolved.atVersion(version);
       signal.throwIfAborted();
-      return {
-        identity: deltaIdentity(table, signal),
-        snapshot: { format: 'delta', version: table.version },
-        source: deltaSource(table),
-        delta: table,
-      };
+      return deltaView(table, signal);
     },
   );
 }

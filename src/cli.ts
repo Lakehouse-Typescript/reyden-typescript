@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { createRequire } from 'node:module';
 import { parseArgs } from 'node:util';
 import { once } from 'node:events';
 import { IcebergTable } from 'iceberg-typescript/table';
@@ -7,10 +8,16 @@ import { bearerToken, createReydenServer } from './http.js';
 import { json } from './response.js';
 import { integer } from './scheduler.js';
 
-const help = `reyden query --iceberg stores=/lake/stores --delta orders=/lake/orders --sql 'SELECT * FROM orders'
-reyden watch --delta orders=/lake/orders --interval-ms 500 --sql 'SELECT count(*) FROM orders'
-reyden explain --delta orders=/lake/orders --sql 'SELECT count(*) FROM orders'
-reyden serve --iceberg stores=/lake/stores --delta orders=/lake/orders --port 8080
+const help = `Usage: reyden <query|watch|explain|serve> [options]
+
+Examples:
+  reyden query --iceberg stores=/lake/stores --delta orders=/lake/orders --sql 'SELECT * FROM orders'
+  reyden watch --delta orders=/lake/orders --interval-ms 500 --sql 'SELECT count(*) FROM orders'
+  reyden explain --delta orders=/lake/orders --sql 'SELECT count(*) FROM orders'
+  reyden serve --iceberg stores=/lake/stores --delta orders=/lake/orders --port 8080
+
+  -h, --help  Show this help
+  --version   Print the installed version when used alone
 
 Repeat --iceberg NAME=PATH and --delta NAME=PATH for each table.
 Use --iceberg-metadata NAME=FILE for a committed local Iceberg metadata file.
@@ -36,6 +43,10 @@ function numeric(name: string, value: string) {
 }
 
 async function main() {
+  if (process.argv.length === 3 && process.argv[2] === '--version') {
+    console.log(createRequire(import.meta.url)('../package.json').version);
+    return;
+  }
   const { values, positionals } = parseArgs({
     allowPositionals: true,
     options: {
@@ -150,6 +161,10 @@ async function main() {
 }
 
 main().catch((error) => {
-  console.error(error instanceof Error ? error.message : error);
+  let message = error instanceof Error ? error.message : String(error);
+  if (error instanceof TypeError && 'code' in error && String(error.code).startsWith('ERR_PARSE_ARGS_')) {
+    message = `${message.split('. To specify a positional argument')[0]}\nRun reyden --help for usage.`;
+  }
+  console.error(message);
   process.exitCode = 1;
 });

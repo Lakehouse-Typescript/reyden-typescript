@@ -14,7 +14,13 @@ import type { TableBinding } from './tables.js';
 type View = Awaited<ReturnType<TableBinding['resolve']>>;
 type Source = TableProviderWithCapabilities;
 type Field = { kind: 'key' | 'sum' | 'count'; name: string };
-type Baseline = { table: DeltaTable; value: QueryResult; epoch: number; scanned: number };
+type Baseline = {
+  table: DeltaTable;
+  location: string | undefined;
+  value: QueryResult;
+  epoch: number;
+  scanned: number;
+};
 
 // Recognize a narrow grammar. The first read always plans and executes the original SQL.
 export function aggregateWatch(sql: string, limits: SqlLimits) {
@@ -115,6 +121,7 @@ export class AggregateWatch {
     // Public result arrays can be mutated by consumers between calls to next().
     this.#baseline = {
       table,
+      location: view.deltaLocation,
       epoch,
       scanned: this.#scanned,
       value: {
@@ -131,6 +138,7 @@ export class AggregateWatch {
       !previous ||
       previous.scanned === 0 ||
       previous.epoch !== epoch ||
+      previous.location !== view.deltaLocation ||
       !(next instanceof DeltaTable) ||
       typeof next.selectFiles !== 'function'
     )

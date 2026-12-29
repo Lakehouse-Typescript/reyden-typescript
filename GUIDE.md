@@ -20,6 +20,11 @@ Use `db.explain(sql, options)` to inspect the plan and `db.explainAnalyze(sql, o
 to execute and profile it. For incremental consumption, iterate over
 `db.stream(sql, options)`. A `break` closes the stream and releases its slot.
 
+Reyden copies SQL parameters when you call a query, planning, stream or
+watch method. You can reuse a parameter array for the next request. A watch
+keeps its original filters across table updates and retries. Start a new
+watch to follow a different set of parameters.
+
 `elapsedMs` includes the wait for a concurrency slot. Subtract `queueMs`
 to estimate the time spent after admission. For repeat measurements, keep
 the SQL and parameters fixed and compare `snapshots` to check that both
@@ -150,6 +155,44 @@ db.registerDelta('orders', async (signal) => {
 Readers can share a refresh. A loader receives a shared abort signal when the last
 reader leaves. Pass that signal to remote I/O. Supply a snapshot ID or Delta version
 to keep the first resolved view for historical reads.
+
+### Read Iceberg and Delta tables from Hive
+
+Pass a trusted Hive Metastore client or an embedded metastore server to
+`registerHive`. The warehouse resolves each table lazily. This example joins
+an Iceberg dimension with a Delta fact table.
+
+```ts
+import { MetastoreClient } from 'hive-metastore/client';
+import { Reyden } from 'reyden-typescript';
+
+const hive = new MetastoreClient({ host: '127.0.0.1', port: 9083 });
+try {
+  const db = new Reyden({ metadataTtlMs: 1000 })
+    .registerHive('stores', hive, { database: 'sales', table: 'stores' })
+    .registerHive('orders', hive, { database: 'sales', table: 'orders' });
+  const result = await db.query(
+    'SELECT city, SUM(cents) FROM orders JOIN stores ON store_id = stores.id GROUP BY city',
+  );
+  console.log(result.rows, result.snapshots);
+} finally {
+  hive.close();
+}
+```
+
+Reyden requests just the name, storage location and parameters through
+`get_table_objects_by_name_req`. Concurrent lookups with the same client and
+database share a request. A repeated join can refresh both tables together.
+Use `{ fresh: true }` to recheck publication immediately.
+
+Set `table_type` or `spark.sql.sources.provider` to `iceberg` or `delta`.
+Iceberg reads the exact file in `metadata_location` and reuses that immutable
+local metadata until the pointer changes. Delta follows the log at
+`sd.location`. Use absolute paths or Hadoop's literal `file:/` locations for
+local tables. For object stores, pass `openIceberg(metadataLocation, signal)`
+or `openDelta(location, signal)` alongside `database` and `table`. Return a
+handle for the given location. The callbacks run on each refresh so the host
+can renew storage credentials.
 
 ### Serve an indexed view
 
