@@ -266,3 +266,21 @@ export class TableBinding {
     }
   }
 }
+
+export async function resolveTables(
+  tables: ReadonlyMap<string, TableBinding>,
+  names: readonly string[],
+  signal: AbortSignal,
+  fresh = false,
+) {
+  if (names.length === 1) return [await tables.get(names[0]!)!.resolve(signal, fresh)];
+  const group = new AbortController();
+  const reader = AbortSignal.any([signal, group.signal]);
+  try {
+    return await Promise.all(names.map((name) => tables.get(name)!.resolve(reader, fresh)));
+  } catch (error) {
+    // Detach just this statement's waiters. Other readers can still finish the same refresh.
+    group.abort(error);
+    throw error;
+  }
+}

@@ -1,12 +1,9 @@
 import { hash } from 'node:crypto';
-import { deserialize, serialize } from 'node:v8';
 import { setTimeout as sleep } from 'node:timers/promises';
 import {
   SqlSession,
   validateSqlLimits,
   type SqlLimits,
-  type QueryExecutionOptions,
-  type QueryResult,
   type QueryStream,
   type SqlRow,
   type TableProviderWithCapabilities,
@@ -20,6 +17,7 @@ import { aggregateWatch, type AggregateWatch } from './incremental.js';
 import {
   icebergTable,
   snapshotTable,
+  resolveTables,
   type TableLoader,
   type SnapshotProvider,
   deltaTable,
@@ -32,6 +30,16 @@ import {
   type TableBinding,
   type TableSnapshot,
 } from './tables.js';
+import {
+  type QueryOptions,
+  type Result,
+  type WarehouseOptions,
+  type WatchOptions,
+  bindOptions,
+  copyObjects,
+  hasObjects,
+} from './query-options.js';
+export { type WarehouseOptions, type QueryOptions, type WatchOptions, type Result } from './query-options.js';
 
 export type { HiveMetastore, HiveTableOptions } from './hive.js';
 export { WarehouseBusyError } from './scheduler.js';
@@ -65,80 +73,8 @@ export type {
   TableIdentifier,
 } from './tables.js';
 
-export interface WarehouseOptions {
-  readonly concurrency?: number;
-  readonly maxQueued?: number;
-  readonly timeoutMs?: number;
-  readonly metadataTtlMs?: number;
-  readonly cacheBytes?: number;
-  readonly cacheEntryBytes?: number;
-  readonly limits?: SqlLimits;
-}
-
-export interface QueryOptions extends QueryExecutionOptions {
-  readonly timeoutMs?: number;
-  readonly fresh?: boolean;
-  /** Only these registered tables are visible to the SQL planner. */
-  readonly allowedTables?: readonly string[];
-}
-
-export interface WatchOptions extends Omit<QueryOptions, 'fresh'> {
-  readonly intervalMs?: number;
-  /** Reuse totals across append-only Delta versions for eligible SUM and COUNT queries. */
-  readonly incremental?: boolean;
-  /** Opt in to bounded retries of the first read and subsequent polls. */
-  readonly retry?: {
-    readonly maxRetries: number;
-    /** Defaults to the watch interval. The warehouse slot is free during this delay. */
-    readonly delayMs?: number;
-    /** The first retry is 1. A successful poll resets the counter. */
-    readonly shouldRetry: (error: unknown, retry: number) => boolean;
-  };
-}
-
-export interface Result extends QueryResult {
-  readonly snapshots: Readonly<Record<string, TableSnapshot>>;
-  readonly elapsedMs: number;
-  readonly queueMs: number;
-}
-
 type Timing = { started: number; queueMs: number };
 type View = Awaited<ReturnType<TableBinding['resolve']>>;
-
-function hasObjects(row: SqlRow) {
-  return row.some((value) => value !== null && typeof value === 'object');
-}
-
-// The SQL engine can return a parameter itself in a result row. Copy nested
-// values, including the visible bytes of views into much larger shared buffers.
-function copyObjects(row: SqlRow): SqlRow {
-  return deserialize(serialize(row));
-}
-
-function bindOptions<T extends QueryOptions>(options: T): T {
-  const copy = { ...options };
-  const values = copy.parameters;
-  if (values === undefined) return copy;
-  return { ...copy, parameters: hasObjects(values) ? copyObjects(values) : values.slice() };
-}
-
-async function resolveTables(
-  tables: ReadonlyMap<string, TableBinding>,
-  names: readonly string[],
-  signal: AbortSignal,
-  fresh = false,
-) {
-  if (names.length === 1) return [await tables.get(names[0]!)!.resolve(signal, fresh)];
-  const group = new AbortController();
-  const reader = AbortSignal.any([signal, group.signal]);
-  try {
-    return await Promise.all(names.map((name) => tables.get(name)!.resolve(reader, fresh)));
-  } catch (error) {
-    // Detach just this statement's waiters. Other readers can still finish the same refresh.
-    group.abort(error);
-    throw error;
-  }
-}
 
 // Bound the digest input, the number of statements and the I/O per statement.
 const maxHintSqlLength = 8192;
