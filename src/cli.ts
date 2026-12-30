@@ -8,13 +8,19 @@ import { bearerToken, createReydenServer } from './http.js';
 import { json } from './response.js';
 import { integer } from './scheduler.js';
 
-const help = `Usage: reyden <query|watch|explain|serve> [options]
+const invokedName = process.argv[1]?.split(/[\\/]/).pop();
+const cliName =
+  invokedName === 'reyden-ts' || invokedName === 'reyden-typescript'
+    ? invokedName
+    : 'reyden';
+
+const help = `Usage: ${cliName} <query|watch|explain|serve> [options]
 
 Examples:
-  reyden query --iceberg stores=/lake/stores --delta orders=/lake/orders --sql 'SELECT * FROM orders'
-  reyden watch --delta orders=/lake/orders --interval-ms 500 --sql 'SELECT count(*) FROM orders'
-  reyden explain --delta orders=/lake/orders --sql 'SELECT count(*) FROM orders'
-  reyden serve --iceberg stores=/lake/stores --delta orders=/lake/orders --port 8080
+  ${cliName} query --iceberg stores=/lake/stores --delta orders=/lake/orders --sql 'SELECT * FROM orders'
+  ${cliName} watch --delta orders=/lake/orders --interval-ms 500 --sql 'SELECT count(*) FROM orders'
+  ${cliName} explain --delta orders=/lake/orders --sql 'SELECT count(*) FROM orders'
+  ${cliName} serve --iceberg stores=/lake/stores --delta orders=/lake/orders --port 8080
 
   -h, --help  Show this help
   --version   Print the installed version when used alone
@@ -163,7 +169,7 @@ async function main() {
 main().catch((error) => {
   let message = error instanceof Error ? error.message : String(error);
   if (error instanceof TypeError && 'code' in error && String(error.code).startsWith('ERR_PARSE_ARGS_')) {
-    message = `${message.split('. To specify a positional argument')[0]}\nRun reyden --help for usage.`;
+    message = `${message.split('. To specify a positional argument')[0]}\nRun ${cliName} --help for usage.`;
   }
   console.error(message);
   process.exitCode = 1;

@@ -2,7 +2,7 @@
 
 Join Apache Iceberg and Delta Lake tables in a live SQL dashboard. Reyden runs in a single Node.js process and reports which table versions each query read. Use read-only SQL from TypeScript or over HTTP.
 
-Node.js 22.15+ · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/reyden-typescript/blob/main/FEATURES.md) · [SQL and HTTP guide](GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
+Node.js 22.15+ · [Quick start](#quick-start) · [CLI](#command-line) · [Features](https://github.com/Lakehouse-Typescript/reyden-typescript/blob/main/FEATURES.md) · [SQL and HTTP guide](GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
 <a id="try-a-live-dashboard"></a>
 
@@ -47,5 +47,11 @@ console.log(result.elapsedMs, result.queueMs, db.stats());
 ```
 
 Each row follows the order of `result.columns`. Check `result.snapshots` for the versions behind the report. Use `db.watch()` to follow new commits or `db.explainAnalyze()` to inspect the query plan.
+
+## Command line
+
+After `npm run build`, use `node dist/cli.js --help` for options or `node dist/cli.js --version` to check the version. The installed command is `reyden`.
+
+Use `explain` with the same `--iceberg` and `--delta` table names as your query to see how the join runs. The [sales dashboard](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs/blob/main/docs/guides/lakehouse-engines.md) follows the results through a rename and compaction.
 
 [CLI](GUIDE.md#cli) · [Serve a local application](GUIDE.md#serve-a-local-application) · [Benchmarks](GUIDE.md#benchmark-a-live-dashboard)
