@@ -2,7 +2,7 @@
 
 Join Apache Iceberg and Delta Lake tables in a live SQL dashboard. Reyden runs in a single Node.js process and reports which table versions each query read. Use read-only SQL from TypeScript or over HTTP.
 
-Node.js 22.15+ · [Quick start](#quick-start) · [CLI](#command-line) · [Features](https://github.com/Lakehouse-Typescript/reyden-typescript/blob/main/FEATURES.md) · [SQL and HTTP guide](GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
+Node.js 22.15+ · [Quick start](#quick-start) · [Install from source](#install-from-source) · [CLI](#command-line) · [Features](https://github.com/Lakehouse-Typescript/reyden-typescript/blob/main/FEATURES.md) · [SQL and HTTP guide](GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
 <a id="try-a-live-dashboard"></a>
 
@@ -55,3 +55,15 @@ After `npm run build`, use `node dist/cli.js --help` for options or `node dist/c
 Use `explain` with the same `--iceberg` and `--delta` table names as your query to see how the join runs. The [sales dashboard](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs/blob/main/docs/guides/lakehouse-engines.md) follows the results through a rename and compaction.
 
 [CLI](GUIDE.md#cli) · [Serve a local application](GUIDE.md#serve-a-local-application) · [Benchmarks](GUIDE.md#benchmark-a-live-dashboard)
+
+## Install from source
+
+From the repository root, install this checkout in a temporary project. The last command prints the version of the installed `reyden` CLI.
+
+```sh
+npm install
+app=$(mktemp -d)
+npm pack --silent --pack-destination "$app"
+npm --prefix "$app" install "$app"/*.tgz
+"$app/node_modules/.bin/reyden" --version
+```

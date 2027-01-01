@@ -41,7 +41,7 @@ import {
 } from './query-options.js';
 export { type WarehouseOptions, type QueryOptions, type WatchOptions, type Result } from './query-options.js';
 
-export type { HiveMetastore, HiveTableOptions } from './hive.js';
+export type { HiveMetastore, HiveTableOptions, HiveTableEntry } from './hive.js';
 export { WarehouseBusyError } from './scheduler.js';
 export {
   getSqlErrorCode,

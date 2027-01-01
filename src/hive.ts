@@ -144,3 +144,5 @@ export function hiveTable(
     throw new TypeError('Expected an Iceberg or Delta Hive table');
   });
 }
+
+export type { Entry as HiveTableEntry };
