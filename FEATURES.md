@@ -1,6 +1,6 @@
 # Reyden features
 
-[Quick start](README.md) · [SQL and HTTP guide](GUIDE.md)
+[Project overview](README.md) · [Quick start](README.md#quick-start) · [CLI](README.md#command-line) · [Guide](GUIDE.md)
 
 ## Join Iceberg and Delta Lake
 

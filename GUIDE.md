@@ -1,6 +1,8 @@
 # Reyden TypeScript — SQL and HTTP guide
 
-[Project and setup](README.md)
+[Project overview](README.md) · [Quick start](README.md#quick-start) · [CLI](README.md#command-line) · [Features](FEATURES.md)
+
+[Query results and timing](#query-results-and-timing) · [CLI](#cli) · [Serve a local application](#serve-a-local-application) · [Handle errors](#handle-errors) · [Development](#development)
 
 This independent TypeScript implementation takes inspiration from
 [Lakehouse Real-Time](https://docs.databricks.com/aws/en/compute/sql-warehouse/real-time).

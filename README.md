@@ -58,7 +58,18 @@ Use `explain` with the same `--iceberg` and `--delta` table names as your query 
 
 ## Install from source
 
-From the repository root, install this checkout in a temporary project. The last command prints the version of the installed `reyden` CLI.
+### Run the local CLI
+
+After `npm install` and `npm run build` in the repository root, use these commands to see the options and version for `reyden`.
+
+```sh
+npm run --silent cli -- --help
+npm run --silent cli -- --version
+```
+
+### Test the npm archive
+
+Pack the checkout and install the archive in a temporary project. The final command prints the version of `reyden` from that project.
 
 ```sh
 npm install
