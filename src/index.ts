@@ -6,7 +6,6 @@ import {
   type SqlLimits,
   type QueryStream,
   type SqlRow,
-  type TableProviderWithCapabilities,
   type PlanStep,
   type AnalyzedPlanStep,
 } from 'iceberg-sql';
@@ -39,6 +38,7 @@ import {
   copyObjects,
   hasObjects,
 } from './query-options.js';
+import { NeedsSnapshot, deferred, closedByCaller, cancellable } from './cancellation.js';
 export { type WarehouseOptions, type QueryOptions, type WatchOptions, type Result } from './query-options.js';
 
 export type { HiveMetastore, HiveTableOptions, HiveTableEntry } from './hive.js';
@@ -80,47 +80,6 @@ type View = Awaited<ReturnType<TableBinding['resolve']>>;
 const maxHintSqlLength = 8192;
 const maxHints = 64;
 const maxPrefetchTables = 8;
-
-// Let the SQL planner resolve identifiers and CTE shadowing. Its snapshot hook is
-// synchronous, so a cold binding suspends planning before any scans can run.
-class NeedsSnapshot {
-  constructor(readonly name: string) {}
-}
-
-function deferred(name: string): TableProviderWithCapabilities {
-  const load = (): never => {
-    throw new NeedsSnapshot(name);
-  };
-  return { columns: [], snapshotForStatement: load, scan: load };
-}
-
-function closedByCaller(error: unknown, close: AbortSignal) {
-  return (
-    close.aborted && (error === close.reason || (error instanceof Error && error.cause === close.reason))
-  );
-}
-
-// Native generators queue return() behind an outstanding next(). Interrupt
-// the poll or queue wait first, so closing a quiet watch always completes.
-function cancellable<T>(
-  parent: AbortSignal | undefined,
-  open: (signal: AbortSignal, close: AbortSignal) => AsyncGenerator<T, void, unknown>,
-): AsyncGenerator<T, void, unknown> {
-  const close = new AbortController();
-  const signal = parent ? AbortSignal.any([parent, close.signal]) : close.signal;
-  const iterator = open(signal, close.signal);
-  const finish = iterator.return.bind(iterator);
-  const fail = iterator.throw.bind(iterator);
-  iterator.throw = (error) => {
-    close.abort();
-    return fail(error);
-  };
-  iterator.return = (value) => {
-    close.abort();
-    return finish(value);
-  };
-  return iterator;
-}
 
 export class Reyden {
   readonly #tables = new Map<string, TableBinding>();

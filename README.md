@@ -1,4 +1,4 @@
-# Reyden TypeScript
+# Reyden TypeScript - Build live SQL dashboards for Iceberg and Delta Lake
 
 Join Apache Iceberg and Delta Lake tables in a live SQL dashboard. Reyden runs in a single Node.js process and reports which table versions each query read. Use read-only SQL from TypeScript or over HTTP.
 
